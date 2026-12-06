@@ -6,14 +6,16 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
+    "dev": "npm run build:ui && wrangler dev",
     "deploy": "wrangler deploy",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.ui.json",
     "test": "vitest run",
     "policy": "python3 scripts/run_workflow.py check-policy",
-    "verify": "npm run typecheck && npm test && npm run policy",
+    "verify": "npm run typecheck && npm test && npm run build:ui && npm run policy",
     "db:migrate:local": "wrangler d1 migrations apply threadsgate --local",
-    "db:migrate:remote": "wrangler d1 migrations apply threadsgate --remote"
+    "db:migrate:remote": "wrangler d1 migrations apply threadsgate --remote",
+    "build:ui": "node scripts/build-ui.mjs",
+    "build:demo": "node scripts/build-ui.mjs --demo"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261203.1",

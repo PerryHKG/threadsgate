@@ -89,6 +89,22 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
   if (pathname === "/healthz") return json({ ok: true });
   if (method === "GET" && pathname.startsWith("/media/")) return serveMedia(env.MEDIA, pathname.slice("/media/".length));
 
+  if (method === "GET" && (pathname === "/" || pathname === "/app")) return Response.redirect(new URL("/app/", url).toString(), 302);
+  if (method === "GET" && pathname.startsWith("/app/")) {
+    const viewer = await resolvePrincipal(req, env);
+    if (viewer?.kind !== "human") return new Response("Forbidden: approver sign-in required.\n", { status: 403 });
+    const res = await env.ASSETS.fetch(req);
+    const out = new Response(res.body, res);
+    out.headers.set("cache-control", "no-store");
+    out.headers.set("x-frame-options", "DENY");
+    out.headers.set("referrer-policy", "no-referrer");
+    out.headers.set(
+      "content-security-policy",
+      "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+    );
+    return out;
+  }
+
   const zone = pathname.startsWith("/api/agent/") ? "agent" : pathname.startsWith("/api/human/") || pathname.startsWith("/oauth/") ? "human" : null;
   if (!zone) return json({ error: "NOT_FOUND" }, 404);
 

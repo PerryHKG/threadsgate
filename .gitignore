@@ -10,3 +10,4 @@ pipeline/.stop_hook_bounces.json
 pipeline/runs/*
 !pipeline/runs/.gitkeep
 coverage/
+public/app/app.js

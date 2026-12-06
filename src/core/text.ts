@@ -47,6 +47,15 @@ export function extractLinks(text: string): string[] {
   return [...text.matchAll(URL_RE)].map((m) => m[0].replace(/[.,;:!?。，、！？]+$/u, ""));
 }
 
+/** Link positions (UTF-16 offsets) using the same rules as `extractLinks`; used for preview highlighting. */
+export function linkRanges(text: string): { start: number; end: number }[] {
+  return [...text.matchAll(URL_RE)].map((m) => {
+    const trimmed = m[0].replace(/[.,;:!?。，、！？]+$/u, "");
+    const start = m.index ?? 0;
+    return { start, end: start + trimmed.length };
+  });
+}
+
 /** Hostname of a link token, lower-cased, or null if unparsable. */
 export function linkHost(link: string): string | null {
   try {

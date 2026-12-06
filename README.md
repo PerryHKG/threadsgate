@@ -4,7 +4,20 @@
 
 threadsgate runs on Cloudflare Workers, D1, R2 and Cloudflare Access, and uses only the official Threads API. It is brand-agnostic: each brand plugs in its own policy and its own Threads account.
 
-> Status: **Phase 1a** (engine and API). The WYSIWYG simulator UI (Phase 1b) and the Antigravity `/threadsgate` skill (Phase 1c) are next.
+> Status: **Phase 1b**. The engine, API and WYSIWYG simulator are built. The Antigravity `/threadsgate` skill (Phase 1c) is next.
+
+## The simulator
+
+`/app/` is the reviewer's workspace. It is served only to approvers: the Worker checks the Access identity again even behind Cloudflare Access.
+
+- **Week queue:** posts are grouped by local day, with status and P0/P1 counts on each.
+- **Phone preview:** posts render the way Threads lays them out (`pre-wrap`, 15/21px type, 1F → 2F reply chain, carousels, links, topic tag, AI label), in light and dark themes.
+- **Live checks while you type:** the character counter and lint run in the browser using the **same modules as the server** (`src/core`), so the preview and the publisher always agree.
+- **Spacing tools you trigger yourself:** *Tidy spacing* strips `**`, trailing spaces and extra blank lines. *Break long paragraphs* splits paragraphs over 220 characters at `。！？`. Nothing changes without a click.
+- **Approve exactly this:** the button sends the content hash on your screen. Unsaved edits disable it, and so do P0 findings.
+- An audit trail is shown for every post.
+
+Try it offline: `npm run build:demo` writes `dist/simulator-demo.html`, a single file with an in-browser backend and a sample week.
 
 ---
 

@@ -1,0 +1,30 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "if [ -f ./scripts/hooks/session_start_guard.py ]; then python3 ./scripts/hooks/session_start_guard.py; elif [ -f ../scripts/hooks/session_start_guard.py ]; then python3 ../scripts/hooks/session_start_guard.py; else printf '%s' '{}'; fi",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -f ./scripts/hooks/pre_tool_guard.py ]; then python3 ./scripts/hooks/pre_tool_guard.py; elif [ -f ../scripts/hooks/pre_tool_guard.py ]; then python3 ../scripts/hooks/pre_tool_guard.py; else printf '%s' '{}'; fi",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "if [ -f ./scripts/hooks/stop_governance_gate.py ]; then python3 ./scripts/hooks/stop_governance_gate.py; elif [ -f ../scripts/hooks/stop_governance_gate.py ]; then python3 ../scripts/hooks/stop_governance_gate.py; else printf '%s' '{}'; fi",
+        "timeout": 15
+      }
+    ]
+  }
+}

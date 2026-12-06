@@ -1,0 +1,12 @@
+# Local development only. Copy to .dev.vars (git-ignored). Never commit real values.
+ENVIRONMENT=development
+PUBLIC_BASE_URL=http://localhost:8787
+DEV_APPROVER_EMAIL=you@example.com
+THREADS_APP_ID=
+THREADS_APP_SECRET=
+# openssl rand -hex 32
+AGENT_API_KEY=
+# openssl rand -base64 32
+TOKEN_ENC_KEY=
+# openssl rand -base64 32
+STATE_HMAC_KEY=

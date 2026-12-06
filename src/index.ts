@@ -1,0 +1,235 @@
+/**
+ * threadsgate Worker entrypoint.
+ *
+ * Route zones (enforce the same split in Cloudflare Access):
+ *   /api/agent/*  Bearer AGENT_API_KEY (maker)         — Access: bypass
+ *   /api/human/*  Cloudflare Access JWT (checker)      — Access: protected
+ *   /oauth/*      Cloudflare Access JWT (checker)      — Access: protected
+ *   /media/*      public, content-addressed (Threads fetches images here) — Access: bypass
+ *   /healthz      public
+ */
+import type { Env } from "./env";
+import { resolvePrincipal, type Principal } from "./lib/auth";
+import { D1Store, type Store } from "./store";
+import { ThreadsClient } from "./threads/client";
+import { mediaKey, putMedia, serveMedia } from "./services/media";
+import {
+  HttpError,
+  approvePost,
+  editPost,
+  ingestBatch,
+  presentPost,
+  reopenPost,
+  revokePost,
+  upsertPolicy,
+  type PostDeps,
+} from "./services/posts";
+import { publishDue } from "./services/publisher";
+import { buildAuthorizeUrl, completeOAuth, refreshTokens, tokenDecryptor } from "./services/accounts";
+
+const MAX_JSON_BYTES = 1024 * 1024;
+
+const json = (data: unknown, status = 200) =>
+  new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" },
+  });
+
+function log(level: "info" | "warn" | "error", msg: string, fields: Record<string, unknown> = {}) {
+  console[level](JSON.stringify({ level, msg, ...fields }));
+}
+
+async function readJson(req: Request): Promise<unknown> {
+  const len = Number(req.headers.get("content-length") ?? "0");
+  if (len > MAX_JSON_BYTES) throw new HttpError(413, "BODY_TOO_LARGE", "JSON body too large");
+  const text = await req.text();
+  if (text.length > MAX_JSON_BYTES) throw new HttpError(413, "BODY_TOO_LARGE", "JSON body too large");
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new HttpError(400, "BAD_JSON", "body must be valid JSON");
+  }
+}
+
+function threadsClient(env: Env): ThreadsClient {
+  return new ThreadsClient({
+    graphBase: env.THREADS_GRAPH_BASE,
+    oauthBase: env.THREADS_OAUTH_BASE,
+    appId: env.THREADS_APP_ID,
+    appSecret: env.THREADS_APP_SECRET,
+  });
+}
+
+function postDeps(env: Env, store: Store): PostDeps {
+  return {
+    store,
+    now: () => new Date(),
+    mediaExists: async (m) => (await env.MEDIA.head(mediaKey(m))) !== null,
+  };
+}
+
+function range(url: URL): { from: string; to: string } {
+  const now = Date.now();
+  const from = url.searchParams.get("from") ?? new Date(now - 24 * 3600_000).toISOString();
+  const to = url.searchParams.get("to") ?? new Date(now + 14 * 24 * 3600_000).toISOString();
+  if (Number.isNaN(Date.parse(from)) || Number.isNaN(Date.parse(to))) throw new HttpError(400, "BAD_RANGE", "from/to must be ISO-8601");
+  return { from: new Date(from).toISOString(), to: new Date(to).toISOString() };
+}
+
+function requireBrand(url: URL): string {
+  const b = url.searchParams.get("brand");
+  if (!b) throw new HttpError(400, "BRAND_REQUIRED", "?brand= is required");
+  return b;
+}
+
+async function route(req: Request, env: Env, url: URL): Promise<Response> {
+  const { pathname } = url;
+  const method = req.method;
+
+  if (pathname === "/healthz") return json({ ok: true });
+  if (method === "GET" && pathname.startsWith("/media/")) return serveMedia(env.MEDIA, pathname.slice("/media/".length));
+
+  const zone = pathname.startsWith("/api/agent/") ? "agent" : pathname.startsWith("/api/human/") || pathname.startsWith("/oauth/") ? "human" : null;
+  if (!zone) return json({ error: "NOT_FOUND" }, 404);
+
+  const principal = await resolvePrincipal(req, env);
+  if (!principal) throw new HttpError(401, "UNAUTHENTICATED", "missing or invalid credentials");
+  if (principal.kind !== zone) throw new HttpError(403, "WRONG_ZONE", `${principal.kind} principal cannot use ${zone} routes`);
+
+  const store = new D1Store(env.DB);
+  const deps = postDeps(env, store);
+  const postId = /^\/api\/(?:agent|human)\/posts\/([\w-]+)(?:\/(approve|revoke|reopen|audit))?$/.exec(pathname);
+
+  // ---------- Maker (agent) ----------
+  if (zone === "agent") {
+    if (method === "PUT" && pathname === "/api/agent/brands") return json(await upsertPolicy(deps, principal, await readJson(req)));
+    if (method === "PUT" && pathname === "/api/agent/media") {
+      return json(await putMedia(env.MEDIA, new Uint8Array(await req.arrayBuffer())), 201);
+    }
+    if (method === "POST" && pathname === "/api/agent/batches") {
+      const results = await ingestBatch(deps, principal, await readJson(req));
+      return json({ results, review_url: `${env.PUBLIC_BASE_URL}/app/` }, 201);
+    }
+    if (method === "GET" && pathname === "/api/agent/posts") {
+      const { from, to } = range(url);
+      return json((await store.listPosts(requireBrand(url), from, to)).map(presentPost));
+    }
+    if (postId && !postId[2]) {
+      if (method === "GET") {
+        const p = await store.getPost(postId[1] as string);
+        return p ? json(presentPost(p)) : json({ error: "POST_NOT_FOUND" }, 404);
+      }
+      if (method === "PATCH") return json(presentPost(await editPost(deps, principal, postId[1] as string, await readJson(req))));
+    }
+    return json({ error: "NOT_FOUND" }, 404);
+  }
+
+  // ---------- Checker (human) ----------
+  const human = principal as Extract<Principal, { kind: "human" }>;
+  if (method === "GET" && pathname === "/api/human/me") return json({ email: human.email });
+  if (method === "GET" && pathname === "/api/human/brands") {
+    const b = await store.getBrand(requireBrand(url));
+    if (!b) return json({ error: "BRAND_NOT_FOUND" }, 404);
+    return json({
+      id: b.id,
+      display_name: b.display_name,
+      timezone: b.timezone,
+      policy: JSON.parse(b.policy_json),
+      policy_sha256: b.policy_sha256,
+      threads_username: b.threads_username,
+      connected: Boolean(b.token_ciphertext),
+      token_expires_at: b.token_expires_at,
+    });
+  }
+  if (method === "GET" && pathname === "/api/human/posts") {
+    const { from, to } = range(url);
+    return json((await store.listPosts(requireBrand(url), from, to)).map(presentPost));
+  }
+  if (postId) {
+    const id = postId[1] as string;
+    const action = postId[2];
+    if (!action && method === "GET") {
+      const p = await store.getPost(id);
+      return p ? json(presentPost(p)) : json({ error: "POST_NOT_FOUND" }, 404);
+    }
+    if (!action && method === "PATCH") return json(presentPost(await editPost(deps, human, id, await readJson(req))));
+    if (action === "approve" && method === "POST") return json(presentPost(await approvePost(deps, human, id, await readJson(req))));
+    if (action === "revoke" && method === "POST") return json(presentPost(await revokePost(deps, human, id)));
+    if (action === "reopen" && method === "POST") return json(presentPost(await reopenPost(deps, human, id)));
+    if (action === "audit" && method === "GET") return json(await store.listAudit(id));
+  }
+
+  if (method === "GET" && pathname === "/oauth/start") {
+    const brandId = requireBrand(url);
+    if (!(await store.getBrand(brandId))) throw new HttpError(404, "BRAND_NOT_FOUND", `brand ${brandId} not registered`);
+    const location = await buildAuthorizeUrl({
+      authorizeUrl: env.THREADS_AUTHORIZE_URL,
+      appId: env.THREADS_APP_ID,
+      redirectUri: `${env.PUBLIC_BASE_URL}/oauth/callback`,
+      brandId,
+      approverEmail: human.email,
+      stateKey: env.STATE_HMAC_KEY,
+      nowSec: Math.floor(Date.now() / 1000),
+    });
+    return Response.redirect(location, 302);
+  }
+  if (method === "GET" && pathname === "/oauth/callback") {
+    const code = url.searchParams.get("code");
+    const state = url.searchParams.get("state");
+    if (!code || !state) throw new HttpError(400, "OAUTH_DENIED", url.searchParams.get("error_description") ?? "authorization was not granted");
+    const r = await completeOAuth({
+      store,
+      threads: threadsClient(env),
+      code,
+      state,
+      redirectUri: `${env.PUBLIC_BASE_URL}/oauth/callback`,
+      stateKey: env.STATE_HMAC_KEY,
+      encKey: env.TOKEN_ENC_KEY,
+      approverEmail: human.email,
+      now: new Date(),
+    }).catch((e: unknown) => {
+      throw new HttpError(400, "OAUTH_FAILED", e instanceof Error ? e.message : "OAuth failed");
+    });
+    return new Response(`threadsgate: brand "${r.brand_id}" is now connected to @${r.username ?? "unknown"}. You can close this tab.\n`, {
+      headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
+    });
+  }
+
+  return json({ error: "NOT_FOUND" }, 404);
+}
+
+export default {
+  async fetch(req: Request, env: Env): Promise<Response> {
+    const url = new URL(req.url);
+    try {
+      return await route(req, env, url);
+    } catch (err) {
+      if (err instanceof HttpError) {
+        if (err.status >= 500) log("error", err.message, { code: err.code, path: url.pathname });
+        return json({ error: err.code, message: err.message, detail: err.detail }, err.status);
+      }
+      log("error", "unhandled", { path: url.pathname, message: err instanceof Error ? err.message : String(err) });
+      return json({ error: "INTERNAL" }, 500);
+    }
+  },
+
+  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    const store = new D1Store(env.DB);
+    const threads = threadsClient(env);
+    if (controller.cron === "17 3 * * *") {
+      ctx.waitUntil(
+        refreshTokens({ store, threads, encKey: env.TOKEN_ENC_KEY, now: new Date() }).then((r) => log("info", "token_refresh", r)),
+      );
+      return;
+    }
+    const outcomes = await publishDue({
+      store,
+      threads,
+      decryptToken: tokenDecryptor(env.TOKEN_ENC_KEY),
+      mediaUrl: (m) => `${env.PUBLIC_BASE_URL}/media/${m.sha256}.${m.ext}`,
+      now: () => new Date(),
+      sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+    });
+    if (outcomes.length > 0) log("info", "publish_run", { outcomes });
+  },
+} satisfies ExportedHandler<Env>;

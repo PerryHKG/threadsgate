@@ -1,0 +1,291 @@
+/**
+ * Persistence boundary. `Store` is an interface so business logic (publisher,
+ * approval) is testable with an in-memory implementation; `D1Store` is the
+ * production implementation using only parameterized statements.
+ */
+
+export type PostStatus = "DRAFT" | "APPROVED" | "PUBLISHING" | "PUBLISHED" | "FAILED" | "RECONCILE_MISMATCH" | "REVOKED";
+
+export interface BrandRow {
+  id: string;
+  display_name: string;
+  timezone: string;
+  policy_json: string;
+  policy_sha256: string;
+  threads_user_id: string | null;
+  threads_username: string | null;
+  token_ciphertext: string | null;
+  token_iv: string | null;
+  token_expires_at: string | null;
+  token_refreshed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PublishedSegment {
+  segment: number;
+  media_id: string;
+  permalink: string | null;
+  readback_sha256: string;
+  match: boolean;
+}
+
+export interface PostRow {
+  id: string;
+  brand_id: string;
+  batch_id: string | null;
+  scheduled_at: string;
+  status: PostStatus;
+  segments_json: string;
+  is_made_with_ai: number;
+  topic_tag: string | null;
+  content_sha256: string;
+  approved_sha256: string | null;
+  approved_by: string | null;
+  approved_at: string | null;
+  lint_json: string;
+  policy_sha256: string;
+  attempt_count: number;
+  last_error: string | null;
+  published_json: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AuditEntry {
+  brand_id: string | null;
+  post_id: string | null;
+  actor: string;
+  action: string;
+  content_sha256?: string | null;
+  detail?: Record<string, unknown>;
+  at: string;
+}
+
+export interface ContentUpdate {
+  segments_json: string;
+  content_sha256: string;
+  lint_json: string;
+  is_made_with_ai: number;
+  topic_tag: string | null;
+  scheduled_at: string;
+  policy_sha256: string;
+  updated_at: string;
+}
+
+export interface Store {
+  getBrand(id: string): Promise<BrandRow | null>;
+  upsertBrandPolicy(b: Pick<BrandRow, "id" | "display_name" | "timezone" | "policy_json" | "policy_sha256">, now: string): Promise<void>;
+  setBrandToken(
+    id: string,
+    t: { token_ciphertext: string; token_iv: string; token_expires_at: string; token_refreshed_at: string; threads_user_id?: string; threads_username?: string | null },
+    now: string,
+  ): Promise<void>;
+  listBrandsNeedingRefresh(refreshedBefore: string): Promise<BrandRow[]>;
+
+  insertPost(p: PostRow): Promise<void>;
+  getPost(id: string): Promise<PostRow | null>;
+  listPosts(brandId: string, fromIso: string, toIso: string): Promise<PostRow[]>;
+  /** Replace content and reset to DRAFT (voids approval). Only from DRAFT/APPROVED/REVOKED/FAILED. */
+  updateContent(id: string, u: ContentUpdate): Promise<boolean>;
+  /** Lock approval iff current hash equals `sha` and status is DRAFT. */
+  approve(id: string, sha: string, by: string, at: string): Promise<boolean>;
+  revoke(id: string, at: string): Promise<boolean>;
+  /** FAILED/REVOKED -> DRAFT with content unchanged; a fresh approval is required. */
+  reopen(id: string, at: string): Promise<boolean>;
+  listDue(nowIso: string, limit: number): Promise<PostRow[]>;
+  /** Posts left in PUBLISHING (worker crash / timeout) since before `updatedBefore`. */
+  listStuckPublishing(updatedBefore: string): Promise<PostRow[]>;
+  /** APPROVED -> PUBLISHING, increments attempt_count. Returns false if lost the race. */
+  claim(id: string, at: string): Promise<boolean>;
+  saveProgress(id: string, publishedJson: string, at: string): Promise<void>;
+  finish(id: string, status: PostStatus, lastError: string | null, at: string): Promise<void>;
+  releaseForRetry(id: string, lastError: string, at: string): Promise<void>;
+  countPublishedSince(brandId: string, sinceIso: string): Promise<number>;
+
+  audit(e: AuditEntry): Promise<void>;
+  listAudit(postId: string): Promise<AuditEntry[]>;
+}
+
+export class D1Store implements Store {
+  constructor(private readonly db: D1Database) {}
+
+  async getBrand(id: string): Promise<BrandRow | null> {
+    return this.db.prepare("SELECT * FROM brands WHERE id = ?").bind(id).first<BrandRow>();
+  }
+
+  async upsertBrandPolicy(
+    b: Pick<BrandRow, "id" | "display_name" | "timezone" | "policy_json" | "policy_sha256">,
+    now: string,
+  ): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO brands (id, display_name, timezone, policy_json, policy_sha256, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET display_name = excluded.display_name, timezone = excluded.timezone,
+           policy_json = excluded.policy_json, policy_sha256 = excluded.policy_sha256, updated_at = excluded.updated_at`,
+      )
+      .bind(b.id, b.display_name, b.timezone, b.policy_json, b.policy_sha256, now, now)
+      .run();
+  }
+
+  async setBrandToken(
+    id: string,
+    t: { token_ciphertext: string; token_iv: string; token_expires_at: string; token_refreshed_at: string; threads_user_id?: string; threads_username?: string | null },
+    now: string,
+  ): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE brands SET token_ciphertext = ?, token_iv = ?, token_expires_at = ?, token_refreshed_at = ?,
+           threads_user_id = COALESCE(?, threads_user_id), threads_username = COALESCE(?, threads_username), updated_at = ?
+         WHERE id = ?`,
+      )
+      .bind(t.token_ciphertext, t.token_iv, t.token_expires_at, t.token_refreshed_at, t.threads_user_id ?? null, t.threads_username ?? null, now, id)
+      .run();
+  }
+
+  async listBrandsNeedingRefresh(refreshedBefore: string): Promise<BrandRow[]> {
+    const r = await this.db
+      .prepare("SELECT * FROM brands WHERE token_ciphertext IS NOT NULL AND token_refreshed_at < ?")
+      .bind(refreshedBefore)
+      .all<BrandRow>();
+    return r.results;
+  }
+
+  async insertPost(p: PostRow): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO posts (id, brand_id, batch_id, scheduled_at, status, segments_json, is_made_with_ai, topic_tag,
+           content_sha256, approved_sha256, approved_by, approved_at, lint_json, policy_sha256, attempt_count,
+           last_error, published_json, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        p.id, p.brand_id, p.batch_id, p.scheduled_at, p.status, p.segments_json, p.is_made_with_ai, p.topic_tag,
+        p.content_sha256, p.approved_sha256, p.approved_by, p.approved_at, p.lint_json, p.policy_sha256, p.attempt_count,
+        p.last_error, p.published_json, p.created_by, p.created_at, p.updated_at,
+      )
+      .run();
+  }
+
+  async getPost(id: string): Promise<PostRow | null> {
+    return this.db.prepare("SELECT * FROM posts WHERE id = ?").bind(id).first<PostRow>();
+  }
+
+  async listPosts(brandId: string, fromIso: string, toIso: string): Promise<PostRow[]> {
+    const r = await this.db
+      .prepare("SELECT * FROM posts WHERE brand_id = ? AND scheduled_at >= ? AND scheduled_at < ? ORDER BY scheduled_at ASC")
+      .bind(brandId, fromIso, toIso)
+      .all<PostRow>();
+    return r.results;
+  }
+
+  async updateContent(id: string, u: ContentUpdate): Promise<boolean> {
+    const r = await this.db
+      .prepare(
+        `UPDATE posts SET segments_json = ?, content_sha256 = ?, lint_json = ?, is_made_with_ai = ?, topic_tag = ?,
+           scheduled_at = ?, policy_sha256 = ?, status = 'DRAFT', approved_sha256 = NULL, approved_by = NULL,
+           approved_at = NULL, updated_at = ?
+         WHERE id = ? AND status IN ('DRAFT','APPROVED','REVOKED','FAILED')`,
+      )
+      .bind(u.segments_json, u.content_sha256, u.lint_json, u.is_made_with_ai, u.topic_tag, u.scheduled_at, u.policy_sha256, u.updated_at, id)
+      .run();
+    return r.meta.changes === 1;
+  }
+
+  async approve(id: string, sha: string, by: string, at: string): Promise<boolean> {
+    const r = await this.db
+      .prepare(
+        `UPDATE posts SET status = 'APPROVED', approved_sha256 = content_sha256, approved_by = ?, approved_at = ?, updated_at = ?
+         WHERE id = ? AND status = 'DRAFT' AND content_sha256 = ?`,
+      )
+      .bind(by, at, at, id, sha)
+      .run();
+    return r.meta.changes === 1;
+  }
+
+  async revoke(id: string, at: string): Promise<boolean> {
+    const r = await this.db
+      .prepare(
+        `UPDATE posts SET status = 'REVOKED', approved_sha256 = NULL, approved_by = NULL, approved_at = NULL, updated_at = ?
+         WHERE id = ? AND status IN ('DRAFT','APPROVED','FAILED')`,
+      )
+      .bind(at, id)
+      .run();
+    return r.meta.changes === 1;
+  }
+
+  async reopen(id: string, at: string): Promise<boolean> {
+    const r = await this.db
+      .prepare(
+        `UPDATE posts SET status = 'DRAFT', approved_sha256 = NULL, approved_by = NULL, approved_at = NULL, updated_at = ?
+         WHERE id = ? AND status IN ('FAILED','REVOKED')`,
+      )
+      .bind(at, id)
+      .run();
+    return r.meta.changes === 1;
+  }
+
+  async listStuckPublishing(updatedBefore: string): Promise<PostRow[]> {
+    const r = await this.db
+      .prepare("SELECT * FROM posts WHERE status = 'PUBLISHING' AND updated_at < ?")
+      .bind(updatedBefore)
+      .all<PostRow>();
+    return r.results;
+  }
+
+  async listDue(nowIso: string, limit: number): Promise<PostRow[]> {
+    const r = await this.db
+      .prepare("SELECT * FROM posts WHERE status = 'APPROVED' AND scheduled_at <= ? ORDER BY scheduled_at ASC LIMIT ?")
+      .bind(nowIso, limit)
+      .all<PostRow>();
+    return r.results;
+  }
+
+  async claim(id: string, at: string): Promise<boolean> {
+    const r = await this.db
+      .prepare("UPDATE posts SET status = 'PUBLISHING', attempt_count = attempt_count + 1, updated_at = ? WHERE id = ? AND status = 'APPROVED'")
+      .bind(at, id)
+      .run();
+    return r.meta.changes === 1;
+  }
+
+  async saveProgress(id: string, publishedJson: string, at: string): Promise<void> {
+    await this.db.prepare("UPDATE posts SET published_json = ?, updated_at = ? WHERE id = ?").bind(publishedJson, at, id).run();
+  }
+
+  async finish(id: string, status: PostStatus, lastError: string | null, at: string): Promise<void> {
+    await this.db.prepare("UPDATE posts SET status = ?, last_error = ?, updated_at = ? WHERE id = ?").bind(status, lastError, at, id).run();
+  }
+
+  async releaseForRetry(id: string, lastError: string, at: string): Promise<void> {
+    await this.db
+      .prepare("UPDATE posts SET status = 'APPROVED', last_error = ?, updated_at = ? WHERE id = ? AND status = 'PUBLISHING'")
+      .bind(lastError, at, id)
+      .run();
+  }
+
+  async countPublishedSince(brandId: string, sinceIso: string): Promise<number> {
+    const r = await this.db
+      .prepare("SELECT COUNT(*) AS n FROM posts WHERE brand_id = ? AND status IN ('PUBLISHED','RECONCILE_MISMATCH') AND updated_at >= ?")
+      .bind(brandId, sinceIso)
+      .first<{ n: number }>();
+    return r?.n ?? 0;
+  }
+
+  async audit(e: AuditEntry): Promise<void> {
+    await this.db
+      .prepare("INSERT INTO audit_log (brand_id, post_id, actor, action, content_sha256, detail_json, at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .bind(e.brand_id, e.post_id, e.actor, e.action, e.content_sha256 ?? null, JSON.stringify(e.detail ?? {}), e.at)
+      .run();
+  }
+
+  async listAudit(postId: string): Promise<AuditEntry[]> {
+    const r = await this.db
+      .prepare("SELECT brand_id, post_id, actor, action, content_sha256, detail_json, at FROM audit_log WHERE post_id = ? ORDER BY id ASC")
+      .bind(postId)
+      .all<{ brand_id: string | null; post_id: string | null; actor: string; action: string; content_sha256: string | null; detail_json: string; at: string }>();
+    return r.results.map((row) => ({ ...row, detail: JSON.parse(row.detail_json) as Record<string, unknown> }));
+  }
+}

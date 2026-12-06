@@ -1,0 +1,24 @@
+{
+  "name": "threadsgate",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Governed Threads publishing engine: WYSIWYG simulator, hash-locked maker-checker approval, scheduled publishing and post-publish reconciliation on Cloudflare Workers.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "policy": "python3 scripts/run_workflow.py check-policy",
+    "verify": "npm run typecheck && npm test && npm run policy",
+    "db:migrate:local": "wrangler d1 migrations apply threadsgate --local",
+    "db:migrate:remote": "wrangler d1 migrations apply threadsgate --remote"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261203.1",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.171.0"
+  }
+}

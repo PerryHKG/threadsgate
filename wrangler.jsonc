@@ -1,0 +1,39 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "threadsgate",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-06",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "traces": { "enabled": true }
+  },
+  "triggers": {
+    // Every 5 min: publish due posts. Daily 03:17 UTC: refresh long-lived Threads tokens.
+    "crons": ["*/5 * * * *", "17 3 * * *"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "threadsgate",
+      "database_id": "REPLACE_WITH_D1_DATABASE_ID",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    { "binding": "MEDIA", "bucket_name": "threadsgate-media" }
+  ],
+  "vars": {
+    "ENVIRONMENT": "production",
+    "PUBLIC_BASE_URL": "https://threadsgate.example.workers.dev",
+    "ACCESS_TEAM_DOMAIN": "REPLACE.cloudflareaccess.com",
+    "ACCESS_AUD": "REPLACE_WITH_ACCESS_APPLICATION_AUD",
+    "APPROVER_EMAILS": "you@example.com",
+    "THREADS_GRAPH_BASE": "https://graph.threads.com/v1.0",
+    "THREADS_OAUTH_BASE": "https://graph.threads.com",
+    "THREADS_AUTHORIZE_URL": "https://threads.com/oauth/authorize"
+  }
+  // Secrets (set with `wrangler secret put <NAME>`; never commit):
+  //   THREADS_APP_ID, THREADS_APP_SECRET, AGENT_API_KEY, TOKEN_ENC_KEY (base64, 32 bytes), STATE_HMAC_KEY
+}

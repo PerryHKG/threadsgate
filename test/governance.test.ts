@@ -1,0 +1,288 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { encryptSecret } from "../src/lib/crypto";
+import type { Principal } from "../src/lib/auth";
+import { approvePost, editPost, HttpError, ingestBatch, reopenPost, revokePost, type PostDeps } from "../src/services/posts";
+import { publishDue, type PublisherDeps } from "../src/services/publisher";
+import { tokenDecryptor } from "../src/services/accounts";
+import { FakeThreads, STREETCOMP_POLICY } from "./fixtures";
+import { MemoryStore } from "./memory-store";
+
+const AGENT: Principal = { kind: "agent" };
+const HUMAN: Principal = { kind: "human", email: "perry@example.com" };
+const KEY = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
+
+// Saturday 2026-12-05 22:00 HKT
+let clock = new Date("2026-12-05T14:00:00.000Z");
+const now = () => new Date(clock);
+
+const ONE_F = "打工仔留意：\n\n今個月有三件事要做。\n\n第一，查清楚強積金。";
+const TWO_F = "詳細清單 👉 https://streetcomp.hk/mpf";
+
+function postDeps(store: MemoryStore): PostDeps {
+  return { store, now, mediaExists: async () => true };
+}
+
+async function expectHttp(p: Promise<unknown>, status: number, code: string) {
+  const err = await p.then(
+    () => null,
+    (e: unknown) => e,
+  );
+  expect(err).toBeInstanceOf(HttpError);
+  expect((err as HttpError).status).toBe(status);
+  expect((err as HttpError).code).toBe(code);
+}
+
+async function seed(store: MemoryStore, segments = [ONE_F, TWO_F], slot = "08:30", date = "2026-12-07") {
+  const [r] = await ingestBatch(postDeps(store), AGENT, {
+    batch_id: "2026-W50",
+    policy: STREETCOMP_POLICY,
+    posts: [{ client_ref: `${date}-${slot}`, local_date: date, slot, segments: segments.map((text) => ({ text })) }],
+  });
+  return r!;
+}
+
+async function connect(store: MemoryStore) {
+  const enc = await encryptSecret("long-lived-token", KEY);
+  await store.setBrandToken(
+    "streetcomp",
+    { token_ciphertext: enc.ciphertext, token_iv: enc.iv, token_expires_at: "2027-02-01T00:00:00.000Z", token_refreshed_at: clock.toISOString(), threads_user_id: "1789", threads_username: "streetcomp" },
+    clock.toISOString(),
+  );
+}
+
+describe("maker-checker: ingest, edit, approve", () => {
+  let store: MemoryStore;
+  beforeEach(() => {
+    clock = new Date("2026-12-05T14:00:00.000Z");
+    store = new MemoryStore();
+  });
+
+  it("ingests as DRAFT, converts HKT slot to UTC, and is idempotent per batch/client_ref", async () => {
+    const r = await seed(store);
+    expect(r.status).toBe("created");
+    expect(r.scheduled_at).toBe("2026-12-07T00:30:00.000Z");
+    expect(r.lint).toEqual([]);
+    expect((await store.getPost(r.post_id))?.status).toBe("DRAFT");
+    const again = await seed(store);
+    expect(again).toMatchObject({ status: "exists", post_id: r.post_id });
+    expect(store.posts.size).toBe(1);
+  });
+
+  it("rejects slots outside the brand policy and past schedules", async () => {
+    await expectHttp(seed(store, [ONE_F], "10:00"), 422, "SLOT_NOT_ALLOWED");
+    await expectHttp(seed(store, [ONE_F], "08:30", "2026-12-01"), 422, "SCHEDULE_IN_PAST");
+  });
+
+  it("only the agent may submit batches", async () => {
+    await expectHttp(ingestBatch(postDeps(store), HUMAN, { batch_id: "x", policy: STREETCOMP_POLICY, posts: [{}] }), 403, "AGENT_ONLY");
+  });
+
+  it("agent can never approve", async () => {
+    const r = await seed(store);
+    await expectHttp(approvePost(postDeps(store), AGENT, r.post_id, { content_sha256: r.content_sha256 }), 403, "HUMAN_ONLY");
+  });
+
+  it("approve-what-you-saw: a stale hash is refused", async () => {
+    const r = await seed(store);
+    await editPost(postDeps(store), AGENT, r.post_id, { segments: [{ text: ONE_F + "\n\n加一句" }, { text: TWO_F }] });
+    await expectHttp(approvePost(postDeps(store), HUMAN, r.post_id, { content_sha256: r.content_sha256 }), 409, "STALE_VIEW");
+  });
+
+  it("human approval locks the exact hash; any later edit voids it", async () => {
+    const r = await seed(store);
+    const approved = await approvePost(postDeps(store), HUMAN, r.post_id, { content_sha256: r.content_sha256 });
+    expect(approved).toMatchObject({ status: "APPROVED", approved_sha256: r.content_sha256, approved_by: HUMAN.kind === "human" ? HUMAN.email : "" });
+
+    await expectHttp(editPost(postDeps(store), AGENT, r.post_id, { segments: [{ text: "sneaky" }] }), 409, "NOT_EDITABLE");
+
+    const edited = await editPost(postDeps(store), HUMAN, r.post_id, { segments: [{ text: ONE_F.replace("\n\n", "\n") }, { text: TWO_F }] });
+    expect(edited.status).toBe("DRAFT");
+    expect(edited.approved_sha256).toBeNull();
+    expect(store.auditLog.map((a) => a.action)).toContain("post.edited_approval_voided");
+  });
+
+  it("P0 lint blocks approval (legacy placeholder)", async () => {
+    const r = await seed(store, [ONE_F, "連結：[待主席填入自有品牌網域，如 streetcomp.hk]"]);
+    expect(r.lint.map((f) => f.code)).toContain("UNFILLED_PLACEHOLDER");
+    await expectHttp(approvePost(postDeps(store), HUMAN, r.post_id, { content_sha256: r.content_sha256 }), 422, "LINT_BLOCKING");
+  });
+
+  it("revoke and reopen require a fresh approval", async () => {
+    const r = await seed(store);
+    await approvePost(postDeps(store), HUMAN, r.post_id, { content_sha256: r.content_sha256 });
+    expect((await revokePost(postDeps(store), HUMAN, r.post_id)).status).toBe("REVOKED");
+    expect((await reopenPost(postDeps(store), HUMAN, r.post_id)).status).toBe("DRAFT");
+    await expectHttp(revokePost(postDeps(store), AGENT, r.post_id), 403, "HUMAN_ONLY");
+  });
+});
+
+describe("publisher", () => {
+  let store: MemoryStore;
+  let threads: FakeThreads;
+  let deps: PublisherDeps;
+
+  beforeEach(async () => {
+    clock = new Date("2026-12-05T14:00:00.000Z");
+    store = new MemoryStore();
+    threads = new FakeThreads();
+    deps = {
+      store,
+      threads,
+      decryptToken: tokenDecryptor(KEY),
+      mediaUrl: (m) => `https://tg.example/media/${m.sha256}.${m.ext}`,
+      now,
+      sleep: async (ms) => {
+        clock = new Date(clock.getTime() + ms);
+      },
+    };
+    await store.upsertBrandPolicy(
+      { id: "streetcomp", display_name: "Streetcomp", timezone: "Asia/Hong_Kong", policy_json: JSON.stringify(STREETCOMP_POLICY), policy_sha256: "x" },
+      clock.toISOString(),
+    );
+    await connect(store);
+  });
+
+  async function approved(segments = [ONE_F, TWO_F], slot = "08:30") {
+    const r = await seed(store, segments, slot);
+    await approvePost({ store, now, mediaExists: async () => true }, HUMAN, r.post_id, { content_sha256: r.content_sha256 });
+    return r.post_id;
+  }
+  const atSlot = (iso = "2026-12-07T00:30:00.000Z", plusMs = 60_000) => {
+    clock = new Date(Date.parse(iso) + plusMs);
+  };
+
+  it("does nothing before the slot", async () => {
+    await approved();
+    expect(await publishDue(deps)).toEqual([]);
+  });
+
+  it("publishes 1F then 2F as a reply chain and reconciles exact text", async () => {
+    const id = await approved();
+    atSlot();
+    const [o] = await publishDue(deps);
+    expect(o).toMatchObject({ post_id: id, result: "PUBLISHED" });
+    const creates = threads.creates();
+    expect(creates[0]).toMatchObject({ media_type: "TEXT", text: ONE_F, reply_to_id: undefined });
+    expect(creates[1]).toMatchObject({ media_type: "TEXT", text: TWO_F });
+    const published = JSON.parse((await store.getPost(id))!.published_json);
+    expect(creates[1]!.reply_to_id).toBe(published[0].media_id);
+    expect(published.every((p: { match: boolean }) => p.match)).toBe(true);
+  });
+
+  it("never publishes DRAFT content", async () => {
+    await seed(store);
+    atSlot();
+    expect(await publishDue(deps)).toEqual([]);
+    expect(threads.calls).toHaveLength(0);
+  });
+
+  it("integrity gate: tampered content after approval is not published", async () => {
+    const id = await approved();
+    store.posts.get(id)!.segments_json = JSON.stringify([{ text: "tampered", media: [] }]);
+    atSlot();
+    const [o] = await publishDue(deps);
+    expect(o).toMatchObject({ result: "FAILED", reason: "INTEGRITY" });
+    expect(threads.calls).toHaveLength(0);
+    expect(store.auditLog.map((a) => a.action)).toContain("publish.integrity_violation");
+  });
+
+  it("flags RECONCILE_MISMATCH when Threads renders different text", async () => {
+    const id = await approved();
+    threads.readbackTransform = (t) => t.replace(/\n\n/g, "\n");
+    atSlot();
+    const [o] = await publishDue(deps);
+    expect(o).toMatchObject({ post_id: id, result: "RECONCILE_MISMATCH" });
+  });
+
+  it("retries transient errors and resumes without re-posting 1F", async () => {
+    const id = await approved();
+    threads.failPublishAt = { call: 2, status: 503 }; // 2F publish fails once
+    atSlot();
+    expect((await publishDue(deps))[0]).toMatchObject({ result: "RETRY" });
+    expect((await store.getPost(id))!.status).toBe("APPROVED");
+
+    threads.failPublishAt = null;
+    expect((await publishDue(deps))[0]).toMatchObject({ result: "PUBLISHED" });
+    const rootCreates = threads.creates().filter((c) => c.text === ONE_F);
+    expect(rootCreates).toHaveLength(1);
+    expect(JSON.parse((await store.getPost(id))!.published_json)).toHaveLength(2);
+  });
+
+  it("fails fast on non-retryable API errors", async () => {
+    await approved();
+    threads.failPublishAt = { call: 1, status: 400 };
+    atSlot();
+    expect((await publishDue(deps))[0]).toMatchObject({ result: "FAILED", reason: "API_ERROR" });
+  });
+
+  it("gives up after max attempts", async () => {
+    const id = await approved();
+    atSlot();
+    for (let i = 0; i < 3; i++) {
+      threads.failPublishAt = { call: i + 1, status: 500 };
+      await publishDue(deps);
+    }
+    const p = (await store.getPost(id))!;
+    expect(p.status).toBe("FAILED");
+    expect(p.last_error).toContain("RETRIES_EXHAUSTED");
+  });
+
+  it("refuses stale slots (worker was down)", async () => {
+    await approved();
+    atSlot(undefined, 3 * 3600_000);
+    expect((await publishDue(deps))[0]).toMatchObject({ result: "FAILED", reason: "STALE_SLOT" });
+    expect(threads.calls).toHaveLength(0);
+  });
+
+  it("enforces the brand daily cap", async () => {
+    await approved([ONE_F], "08:30");
+    await approved([ONE_F + "!"], "12:30");
+    await store.upsertBrandPolicy(
+      { id: "streetcomp", display_name: "Streetcomp", timezone: "Asia/Hong_Kong", policy_json: JSON.stringify({ ...STREETCOMP_POLICY, max_posts_per_day: 1 }), policy_sha256: "y" },
+      clock.toISOString(),
+    );
+    atSlot();
+    expect((await publishDue(deps))[0]).toMatchObject({ result: "PUBLISHED" });
+    atSlot("2026-12-07T04:30:00.000Z");
+    expect((await publishDue(deps))[0]).toMatchObject({ result: "FAILED", reason: "DAILY_CAP" });
+  });
+
+  it("policy drift: re-lints against the current brand policy at publish time", async () => {
+    await approved([ONE_F, TWO_F]);
+    await store.upsertBrandPolicy(
+      { id: "streetcomp", display_name: "Streetcomp", timezone: "Asia/Hong_Kong", policy_json: JSON.stringify({ ...STREETCOMP_POLICY, banned_terms: ["強積金"] }), policy_sha256: "z" },
+      clock.toISOString(),
+    );
+    atSlot();
+    expect((await publishDue(deps))[0]).toMatchObject({ result: "FAILED", reason: "POLICY_DRIFT" });
+  });
+
+  it("waits for media containers and builds carousels", async () => {
+    const sha = (c: string) => c.repeat(64);
+    const r = await ingestBatch({ store, now, mediaExists: async () => true }, AGENT, {
+      batch_id: "w",
+      policy: STREETCOMP_POLICY,
+      posts: [{ local_date: "2026-12-07", slot: "08:30", segments: [{ text: ONE_F, media: [{ sha256: sha("a"), ext: "png", alt_text: "chart" }, { sha256: sha("b"), ext: "jpg", alt_text: "table" }] }] }],
+    });
+    await approvePost({ store, now, mediaExists: async () => true }, HUMAN, r[0]!.post_id, { content_sha256: r[0]!.content_sha256 });
+    threads.statusSeq = ["IN_PROGRESS", "FINISHED"];
+    atSlot();
+    expect((await publishDue(deps))[0]).toMatchObject({ result: "PUBLISHED" });
+    const c = threads.creates();
+    expect(c.slice(0, 2).every((x) => x.is_carousel_item === true && x.media_type === "IMAGE")).toBe(true);
+    expect(c[0]!.image_url).toBe(`https://tg.example/media/${sha("a")}.png`);
+    expect(c[2]).toMatchObject({ media_type: "CAROUSEL", text: ONE_F });
+  });
+
+  it("does not auto-retry rows stuck in PUBLISHING (double-post guard)", async () => {
+    const id = await approved();
+    atSlot();
+    await store.claim(id, clock.toISOString());
+    clock = new Date(clock.getTime() + 31 * 60_000);
+    await publishDue(deps);
+    const p = (await store.getPost(id))!;
+    expect(p.status).toBe("FAILED");
+    expect(p.last_error).toContain("STUCK_PUBLISHING");
+    expect(threads.calls).toHaveLength(0);
+  });
+});

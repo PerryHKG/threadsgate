@@ -1,0 +1,58 @@
+import type { BrandPolicy } from "../src/core/policy";
+import type { ThreadsPort } from "../src/services/publisher";
+
+export const STREETCOMP_POLICY: BrandPolicy = {
+  brand_id: "streetcomp",
+  display_name: "Streetcomp",
+  timezone: "Asia/Hong_Kong",
+  slots: ["08:30", "12:30", "19:30", "21:30"],
+  max_posts_per_day: 5,
+  primary_post_max_links: 0,
+  reply_link_allowed_domains: ["streetcomp.hk"],
+  forbidden_link_domains: ["pages.dev", "workers.dev"],
+  banned_terms: ["game-changer"],
+  require_ai_label: false,
+};
+
+/** Scriptable fake of the Threads API. Text read-back echoes what was posted unless overridden. */
+export class FakeThreads implements ThreadsPort {
+  calls: { op: string; args: unknown }[] = [];
+  private seq = 0;
+  private containers = new Map<string, { text?: string; statusSeq: string[] }>();
+  private media = new Map<string, string>();
+  /** Hooks for scenario control. */
+  failPublishAt: { call: number; status: number } | null = null;
+  readbackTransform: (t: string) => string = (t) => t;
+  statusSeq: string[] = ["FINISHED"];
+  private publishCount = 0;
+
+  async createContainer(userId: string, _token: string, p: Parameters<ThreadsPort["createContainer"]>[2]) {
+    const id = `c${++this.seq}`;
+    this.calls.push({ op: "create", args: { userId, ...p } });
+    this.containers.set(id, { text: p.text, statusSeq: [...this.statusSeq] });
+    return id;
+  }
+  async containerStatus(containerId: string) {
+    const c = this.containers.get(containerId);
+    const status = (c && c.statusSeq.length > 1 ? c.statusSeq.shift() : c?.statusSeq[0]) ?? "ERROR";
+    return { status: status as "FINISHED" };
+  }
+  async publish(userId: string, _token: string, creationId: string) {
+    this.publishCount++;
+    if (this.failPublishAt && this.failPublishAt.call === this.publishCount) {
+      const { ThreadsApiError } = await import("../src/threads/client");
+      const s = this.failPublishAt.status;
+      throw new ThreadsApiError(`HTTP ${s}`, s, s === 429 || s >= 500, null);
+    }
+    const id = `m${++this.seq}`;
+    this.calls.push({ op: "publish", args: { userId, creationId } });
+    this.media.set(id, this.containers.get(creationId)?.text ?? "");
+    return id;
+  }
+  async getMedia(mediaId: string) {
+    return { id: mediaId, text: this.readbackTransform(this.media.get(mediaId) ?? ""), permalink: `https://threads.com/p/${mediaId}` };
+  }
+  creates() {
+    return this.calls.filter((c) => c.op === "create").map((c) => c.args as Record<string, unknown>);
+  }
+}

@@ -5,7 +5,7 @@
  */
 import { canonicalPostHash, type MediaRef, type Segment } from "../core/hash";
 import { hasBlocking, lintSegments, type LintFinding } from "../core/lint";
-import type { BrandPolicy } from "../core/policy";
+import { policyHash, type BrandPolicy } from "../core/policy";
 import { STREETCOMP_DEMO_POLICY, demoPosts } from "./demo-data";
 
 export type Status = "DRAFT" | "APPROVED" | "PUBLISHING" | "PUBLISHED" | "FAILED" | "RECONCILE_MISMATCH" | "REVOKED";
@@ -36,6 +36,14 @@ export interface Brand {
   timezone: string;
   policy: BrandPolicy;
   policy_sha256: string;
+  /** False until a human acknowledges the active policy; approvals are blocked meanwhile. */
+  policy_acked: boolean;
+  policy_acked_by: string | null;
+  policy_acked_at: string | null;
+  /** Proposed by the maker agent; not enforced until a human accepts it. */
+  pending_policy: BrandPolicy | null;
+  pending_policy_sha256: string | null;
+  pending_since: string | null;
   threads_username: string | null;
   connected: boolean;
 }
@@ -74,6 +82,8 @@ export interface Api {
   revoke(id: string): Promise<Post>;
   reopen(id: string): Promise<Post>;
   audit(id: string): Promise<AuditItem[]>;
+  ackPolicy(brandId: string, policySha: string): Promise<void>;
+  rejectPolicy(brandId: string, policySha: string): Promise<void>;
   mediaUrl(m: MediaRef): string;
 }
 
@@ -114,6 +124,12 @@ export class HttpApi implements Api {
   audit(id: string) {
     return this.call<AuditItem[]>(`/api/human/posts/${encodeURIComponent(id)}/audit`);
   }
+  async ackPolicy(brandId: string, policySha: string) {
+    await this.call(`/api/human/brands/${encodeURIComponent(brandId)}/policy/ack`, { method: "POST", body: JSON.stringify({ policy_sha256: policySha }) });
+  }
+  async rejectPolicy(brandId: string, policySha: string) {
+    await this.call(`/api/human/brands/${encodeURIComponent(brandId)}/policy/reject`, { method: "POST", body: JSON.stringify({ policy_sha256: policySha }) });
+  }
   mediaUrl(m: MediaRef) {
     return `/media/${m.sha256}.${m.ext}`;
   }
@@ -125,9 +141,17 @@ export class DemoApi implements Api {
   private log = new Map<string, AuditItem[]>();
   private ready: Promise<void>;
   private readonly email = "you@example.com";
+  private policy: BrandPolicy = STREETCOMP_DEMO_POLICY;
+  private policySha = "";
+  private pending: BrandPolicy | null = null;
+  private pendingSha: string | null = null;
 
   constructor() {
     this.ready = (async () => {
+      this.policySha = await policyHash(this.policy);
+      // The maker agent "helpfully" tries to loosen two controls; it stays pending until you decide.
+      this.pending = { ...STREETCOMP_DEMO_POLICY, primary_post_max_links: 1, banned_terms: ["保證回報"] };
+      this.pendingSha = await policyHash(this.pending);
       for (const p of await demoPosts()) {
         this.store.set(p.id, p);
         this.log.set(p.id, [{ actor: "agent", action: "post.created", content_sha256: p.content_sha256, at: p.updated_at }]);
@@ -150,15 +174,37 @@ export class DemoApi implements Api {
     return { email: this.email };
   }
   async brand(): Promise<Brand> {
+    await this.ready;
     return {
       id: "streetcomp",
       display_name: "Streetcomp",
-      timezone: STREETCOMP_DEMO_POLICY.timezone,
-      policy: STREETCOMP_DEMO_POLICY,
-      policy_sha256: "demo",
+      timezone: this.policy.timezone,
+      policy: this.policy,
+      policy_sha256: this.policySha,
+      policy_acked: true,
+      policy_acked_by: this.email,
+      policy_acked_at: null,
+      pending_policy: this.pending,
+      pending_policy_sha256: this.pendingSha,
+      pending_since: this.pending ? new Date().toISOString() : null,
       threads_username: "streetcomp",
       connected: false,
     };
+  }
+  async ackPolicy(_b: string, sha: string) {
+    await this.ready;
+    if (!this.pending || sha !== this.pendingSha) throw new ApiError(409, "STALE_VIEW", "the proposed policy changed since you loaded it");
+    this.policy = this.pending;
+    this.policySha = sha;
+    this.pending = this.pendingSha = null;
+    for (const p of this.store.values()) {
+      if (p.status === "DRAFT" || p.status === "APPROVED") p.lint = lintSegments(p.segments, this.policy, { isMadeWithAi: p.is_made_with_ai });
+    }
+  }
+  async rejectPolicy(_b: string, sha: string) {
+    await this.ready;
+    if (!this.pending || sha !== this.pendingSha) throw new ApiError(409, "STALE_VIEW", "no matching pending policy");
+    this.pending = this.pendingSha = null;
   }
   async posts(_b: string, from: string, to: string) {
     await this.ready;
@@ -176,7 +222,7 @@ export class DemoApi implements Api {
     if (patch.topic_tag !== undefined) p.topic_tag = patch.topic_tag;
     const from = p.content_sha256;
     p.content_sha256 = await canonicalPostHash({ brand_id: p.brand_id, segments: p.segments, is_made_with_ai: p.is_made_with_ai, topic_tag: p.topic_tag });
-    p.lint = lintSegments(p.segments, STREETCOMP_DEMO_POLICY, { isMadeWithAi: p.is_made_with_ai });
+    p.lint = lintSegments(p.segments, this.policy, { isMadeWithAi: p.is_made_with_ai });
     p.status = "DRAFT";
     p.approved_sha256 = p.approved_by = p.approved_at = null;
     p.updated_at = new Date().toISOString();

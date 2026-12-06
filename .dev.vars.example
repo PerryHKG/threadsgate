@@ -2,6 +2,10 @@
 ENVIRONMENT=development
 PUBLIC_BASE_URL=http://localhost:8787
 DEV_APPROVER_EMAIL=you@example.com
+APPROVER_EMAILS=you@example.com
+# Production only (Cloudflare Access): your-team.cloudflareaccess.com and the Access app AUD tag
+ACCESS_TEAM_DOMAIN=
+ACCESS_AUD=
 THREADS_APP_ID=
 THREADS_APP_SECRET=
 # openssl rand -hex 32

@@ -1,7 +1,7 @@
 // Bundles the simulator (src/ui) for the Worker's static assets, and optionally
 // emits a single-file offline demo (dist/simulator-demo.html) with an in-browser backend.
 import { build } from "esbuild";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 
 const demo = process.argv.includes("--demo");
 
@@ -16,6 +16,15 @@ await build({
   legalComments: "none",
 });
 console.log("built public/app/app.js");
+
+// Public demo at /demo/: same bundle, in-browser DemoApi (selected by path), no server data.
+await mkdir("public/demo", { recursive: true });
+await Promise.all([
+  copyFile("public/app/app.js", "public/demo/app.js"),
+  copyFile("public/app/app.css", "public/demo/app.css"),
+  readFile("public/app/index.html", "utf8").then((html) => writeFile("public/demo/index.html", html.replace("threadsgate · simulator", "threadsgate · simulator (demo)"))),
+]);
+console.log("built public/demo/");
 
 if (demo) {
   const [js, css] = await Promise.all([readFile("public/app/app.js", "utf8"), readFile("public/app/app.css", "utf8")]);

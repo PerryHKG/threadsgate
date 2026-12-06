@@ -10,8 +10,8 @@ export class MemoryStore implements Store {
     const b = this.brands.get(id);
     return b ? { ...b } : null;
   }
-  async upsertBrandPolicy(b: Pick<BrandRow, "id" | "display_name" | "timezone" | "policy_json" | "policy_sha256">, now: string) {
-    const prev = this.brands.get(b.id);
+  async createBrand(b: Pick<BrandRow, "id" | "display_name" | "timezone" | "policy_json" | "policy_sha256">, now: string) {
+    if (this.brands.has(b.id)) return false;
     this.brands.set(b.id, {
       threads_user_id: null,
       threads_username: null,
@@ -19,11 +19,60 @@ export class MemoryStore implements Store {
       token_iv: null,
       token_expires_at: null,
       token_refreshed_at: null,
+      pending_policy_json: null,
+      pending_policy_sha256: null,
+      pending_since: null,
+      policy_acked_by: null,
+      policy_acked_at: null,
       created_at: now,
-      ...prev,
       ...b,
       updated_at: now,
     });
+    return true;
+  }
+  async proposePolicy(id: string, json: string, sha: string, now: string) {
+    const b = this.brands.get(id);
+    if (b) Object.assign(b, { pending_policy_json: json, pending_policy_sha256: sha, pending_since: now, updated_at: now });
+  }
+  async ackPolicy(id: string, sha: string, promoted: { display_name: string; timezone: string } | null, by: string, at: string) {
+    const b = this.brands.get(id);
+    if (!b) return false;
+    if (promoted) {
+      if (b.pending_policy_sha256 !== sha) return false;
+      Object.assign(b, {
+        policy_json: b.pending_policy_json,
+        policy_sha256: b.pending_policy_sha256,
+        ...promoted,
+        pending_policy_json: null,
+        pending_policy_sha256: null,
+        pending_since: null,
+        policy_acked_by: by,
+        policy_acked_at: at,
+        updated_at: at,
+      });
+      return true;
+    }
+    if (b.pending_policy_sha256 !== null || b.policy_acked_at !== null || b.policy_sha256 !== sha) return false;
+    Object.assign(b, { policy_acked_by: by, policy_acked_at: at, updated_at: at });
+    return true;
+  }
+  async rejectPendingPolicy(id: string, sha: string, at: string) {
+    const b = this.brands.get(id);
+    if (!b || b.pending_policy_sha256 !== sha) return false;
+    Object.assign(b, { pending_policy_json: null, pending_policy_sha256: null, pending_since: null, updated_at: at });
+    return true;
+  }
+  async updateLint(postId: string, lintJson: string, policySha: string) {
+    const p = this.posts.get(postId);
+    if (p) Object.assign(p, { lint_json: lintJson, policy_sha256: policySha });
+  }
+  /** Test helper: install an active, acknowledged policy directly. */
+  forcePolicy(b: Pick<BrandRow, "id" | "display_name" | "timezone" | "policy_json" | "policy_sha256">, now: string) {
+    const prev = this.brands.get(b.id);
+    if (!prev) {
+      void this.createBrand(b, now);
+    }
+    Object.assign(this.brands.get(b.id)!, b, { policy_acked_by: "test", policy_acked_at: now, updated_at: now });
   }
   async setBrandToken(id: string, t: Parameters<Store["setBrandToken"]>[1], now: string) {
     const b = this.brands.get(id);

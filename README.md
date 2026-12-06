@@ -92,6 +92,7 @@ sequenceDiagram
 | Separation of duties: the agent cannot approve, revoke, reopen or connect accounts | [`src/services/posts.ts`](src/services/posts.ts), route zones in [`src/index.ts`](src/index.ts) |
 | Approval is bound to a SHA-256 of the exact content, and any edit voids it | conditional `UPDATE` in [`src/store.ts`](src/store.ts) |
 | Integrity: the publisher recomputes the hash before release | [`src/services/publisher.ts`](src/services/publisher.ts) |
+| The maker cannot change the checker's rulebook: agent policy changes stay **pending** until a human accepts a field-by-field diff (hash-bound), and approvals are blocked until a new brand's policy is acknowledged | `upsertPolicy` / `ackPolicy` in [`src/services/posts.ts`](src/services/posts.ts), banner in the simulator |
 | Policy drift: content is re-linted against the brand's current policy at release | publisher |
 | Stale slots (more than 2h late) are never published | publisher |
 | Daily cap per brand, counted in the brand's local day | publisher |
@@ -125,7 +126,18 @@ sequenceDiagram
 
 ## Brand policy contract
 
-Each brand keeps its policy in its **own private repo**, under the `threads` key of the `AGENTS.md` policy JSON block. The agent sends the policy with each batch.
+Each brand keeps its policy in its **own private repo**, under the `threads` key of the `AGENTS.md` policy JSON block. The agent sends the policy with each batch, but sending is only a **proposal**:
+
+```mermaid
+stateDiagram-v2
+  [*] --> Unacknowledged: agent registers brand
+  Unacknowledged --> Active: human acknowledges (approvals unlocked)
+  Active --> Pending: agent sends a different policy
+  Pending --> Active: human accepts diff (promote + re-lint open posts)
+  Pending --> Active: human rejects (old policy kept)
+```
+
+Lint, approvals and publishing always use the **active** policy.
 
 ```json
 {
@@ -150,8 +162,8 @@ Each brand keeps its policy in its **own private repo**, under the `threads` key
 | Zone | Auth | Endpoints |
 |---|---|---|
 | Agent (maker) | `Authorization: Bearer $AGENT_API_KEY` | `PUT /api/agent/brands`, `PUT /api/agent/media` (raw image body), `POST /api/agent/batches`, `GET /api/agent/posts?brand=`, `GET` and `PATCH /api/agent/posts/:id` (DRAFT only) |
-| Human (checker) | Cloudflare Access | `GET /api/human/me`, `GET /api/human/brands?brand=`, `GET /api/human/posts?brand=`, `GET` and `PATCH /api/human/posts/:id`, `POST .../approve` `{content_sha256}`, `POST .../revoke`, `POST .../reopen`, `GET .../audit`, `GET /oauth/start?brand=` |
-| Public | none | `GET /media/:sha256.:ext`, `GET /healthz` |
+| Human (checker) | Cloudflare Access | `GET /api/human/me`, `GET /api/human/brands?brand=`, `GET /api/human/posts?brand=`, `GET` and `PATCH /api/human/posts/:id`, `POST .../approve` `{content_sha256}`, `POST .../revoke`, `POST .../reopen`, `GET .../audit`, `POST /api/human/brands/:id/policy/ack` `{policy_sha256}`, `POST /api/human/brands/:id/policy/reject` `{policy_sha256}`, `GET /oauth/start?brand=` |
+| Public | none | `GET /media/:sha256.:ext`, `GET /demo/` (offline simulator demo, no server data), `GET /healthz` |
 
 Batch example:
 
@@ -189,20 +201,22 @@ Batch example:
    openssl rand -hex 32    | npx wrangler secret put AGENT_API_KEY
    npx wrangler secret put THREADS_APP_ID
    npx wrangler secret put THREADS_APP_SECRET
+   # Deployment-specific values are secrets too, so the public config stays operator-neutral
+   npx wrangler secret put APPROVER_EMAILS     # comma-separated
+   npx wrangler secret put PUBLIC_BASE_URL     # e.g. https://threadsgate.<subdomain>.workers.dev
    ```
-3. **Cloudflare Access.** Create a self-hosted application on the Worker hostname, with an Allow policy for your approver emails. Then add **Bypass** policies for `/api/agent/*`, `/media/*` and `/healthz`. Threads must be able to fetch images, and the agent authenticates with its bearer key. Put the application AUD and your team domain into `ACCESS_AUD` and `ACCESS_TEAM_DOMAIN`, and set `APPROVER_EMAILS` and `PUBLIC_BASE_URL`.
+3. **Cloudflare Access.** Create a self-hosted application on the Worker hostname, with an Allow policy for your approver emails. Then add **Bypass** policies for `/api/agent/*`, `/media/*`, `/demo/*` and `/healthz`. Threads must be able to fetch images, and the agent authenticates with its bearer key. Store the application AUD and your team domain as the `ACCESS_AUD` and `ACCESS_TEAM_DOMAIN` secrets.
 4. **Meta app.**
    - Create an app with the Threads use case.
    - Add the redirect URI `${PUBLIC_BASE_URL}/oauth/callback`.
    - Add each brand account as a **Threads Tester**. The account accepts the invite in Threads → Settings → Account → Website permissions.
    - Testers can grant all permissions without App Review. That is enough for publishing to your own accounts.
-5. **Deploy and connect.** Run `npm run deploy`. Register the brand policy, then open `/oauth/start?brand=<id>` as an approver.
+5. **Deploy and connect.** Run `npm run deploy`. Register the brand policy, acknowledge it in the simulator, then open `/oauth/start?brand=<id>` as an approver.
 
 Local development: copy `.dev.vars.example` to `.dev.vars`, run `npm run db:migrate:local`, then `npm run dev`.
 
 ## Known limitations
 
-- **The maker supplies the brand policy.** The agent pushes the policy with each batch, so a compromised agent could loosen it. Every change is hashed and audited (`brand.policy_changed`), and posts are re-linted at release time. **Planned:** policy changes take effect only after a human acknowledges them.
 - **Character counting for CJK and complex emoji sequences** follows Meta's documented rule and has not yet been calibrated against live posts. Phase 0 will turn real read-backs into fixtures.
 - **No webhooks.** They require a Live-mode app and business verification, so reply handling (Phase 2) will poll.
 - **No DMs.** Threads has no public messaging API. Any tool that claims Threads DM automation is not using the official API.

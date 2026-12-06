@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { encryptSecret } from "../src/lib/crypto";
 import type { Principal } from "../src/lib/auth";
-import { approvePost, editPost, HttpError, ingestBatch, reopenPost, revokePost, type PostDeps } from "../src/services/posts";
+import { ackPolicy, approvePost, editPost, HttpError, ingestBatch, rejectPolicy, reopenPost, revokePost, upsertPolicy, type PostDeps } from "../src/services/posts";
 import { publishDue, type PublisherDeps } from "../src/services/publisher";
 import { tokenDecryptor } from "../src/services/accounts";
 import { FakeThreads, STREETCOMP_POLICY } from "./fixtures";
@@ -32,13 +32,14 @@ async function expectHttp(p: Promise<unknown>, status: number, code: string) {
   expect((err as HttpError).code).toBe(code);
 }
 
-async function seed(store: MemoryStore, segments = [ONE_F, TWO_F], slot = "08:30", date = "2026-12-07") {
-  const [r] = await ingestBatch(postDeps(store), AGENT, {
+async function seed(store: MemoryStore, segments = [ONE_F, TWO_F], slot = "08:30", date = "2026-12-07", ack = true) {
+  const { policy, results } = await ingestBatch(postDeps(store), AGENT, {
     batch_id: "2026-W50",
     policy: STREETCOMP_POLICY,
     posts: [{ client_ref: `${date}-${slot}`, local_date: date, slot, segments: segments.map((text) => ({ text })) }],
   });
-  return r!;
+  if (ack && !policy.acked) await ackPolicy(postDeps(store), HUMAN, policy.brand_id, { policy_sha256: policy.active_sha256 });
+  return results[0]!;
 }
 
 async function connect(store: MemoryStore) {
@@ -135,7 +136,7 @@ describe("publisher", () => {
         clock = new Date(clock.getTime() + ms);
       },
     };
-    await store.upsertBrandPolicy(
+    store.forcePolicy(
       { id: "streetcomp", display_name: "Streetcomp", timezone: "Asia/Hong_Kong", policy_json: JSON.stringify(STREETCOMP_POLICY), policy_sha256: "x" },
       clock.toISOString(),
     );
@@ -237,7 +238,7 @@ describe("publisher", () => {
   it("enforces the brand daily cap", async () => {
     await approved([ONE_F], "08:30");
     await approved([ONE_F + "!"], "12:30");
-    await store.upsertBrandPolicy(
+    store.forcePolicy(
       { id: "streetcomp", display_name: "Streetcomp", timezone: "Asia/Hong_Kong", policy_json: JSON.stringify({ ...STREETCOMP_POLICY, max_posts_per_day: 1 }), policy_sha256: "y" },
       clock.toISOString(),
     );
@@ -249,7 +250,7 @@ describe("publisher", () => {
 
   it("policy drift: re-lints against the current brand policy at publish time", async () => {
     await approved([ONE_F, TWO_F]);
-    await store.upsertBrandPolicy(
+    store.forcePolicy(
       { id: "streetcomp", display_name: "Streetcomp", timezone: "Asia/Hong_Kong", policy_json: JSON.stringify({ ...STREETCOMP_POLICY, banned_terms: ["強積金"] }), policy_sha256: "z" },
       clock.toISOString(),
     );
@@ -259,7 +260,7 @@ describe("publisher", () => {
 
   it("waits for media containers and builds carousels", async () => {
     const sha = (c: string) => c.repeat(64);
-    const r = await ingestBatch({ store, now, mediaExists: async () => true }, AGENT, {
+    const { results: r } = await ingestBatch({ store, now, mediaExists: async () => true }, AGENT, {
       batch_id: "w",
       policy: STREETCOMP_POLICY,
       posts: [{ local_date: "2026-12-07", slot: "08:30", segments: [{ text: ONE_F, media: [{ sha256: sha("a"), ext: "png", alt_text: "chart" }, { sha256: sha("b"), ext: "jpg", alt_text: "table" }] }] }],
@@ -284,5 +285,58 @@ describe("publisher", () => {
     expect(p.status).toBe("FAILED");
     expect(p.last_error).toContain("STUCK_PUBLISHING");
     expect(threads.calls).toHaveLength(0);
+  });
+});
+
+describe("policy changes need human acknowledgement (maker cannot edit the checker's rulebook)", () => {
+  let store: MemoryStore;
+  beforeEach(() => {
+    clock = new Date("2026-12-05T14:00:00.000Z");
+    store = new MemoryStore();
+  });
+
+  it("a new brand's policy blocks approvals until a human acknowledges it", async () => {
+    const r = await seed(store, undefined, undefined, undefined, false);
+    await expectHttp(approvePost(postDeps(store), HUMAN, r.post_id, { content_sha256: r.content_sha256 }), 409, "POLICY_UNACKED");
+    const b = (await store.getBrand("streetcomp"))!;
+    await expectHttp(ackPolicy(postDeps(store), AGENT, "streetcomp", { policy_sha256: b.policy_sha256 }), 403, "HUMAN_ONLY");
+    await expectHttp(ackPolicy(postDeps(store), HUMAN, "streetcomp", { policy_sha256: "0".repeat(64) }), 409, "STALE_VIEW");
+    const st = await ackPolicy(postDeps(store), HUMAN, "streetcomp", { policy_sha256: b.policy_sha256 });
+    expect(st).toMatchObject({ acked: true, pending_sha256: null });
+    expect((await approvePost(postDeps(store), HUMAN, r.post_id, { content_sha256: r.content_sha256 })).status).toBe("APPROVED");
+  });
+
+  it("an agent-side policy change stays pending; lint keeps using the active policy", async () => {
+    await seed(store);
+    const before = (await store.getBrand("streetcomp"))!;
+    const loosened = { ...STREETCOMP_POLICY, banned_terms: [] as string[], max_posts_per_day: 20 };
+    const st = await upsertPolicy(postDeps(store), AGENT, loosened);
+    expect(st.active_sha256).toBe(before.policy_sha256);
+    expect(st.pending_sha256).not.toBeNull();
+    expect(st.acked).toBe(true);
+    expect(JSON.parse((await store.getBrand("streetcomp"))!.policy_json).max_posts_per_day).toBe(STREETCOMP_POLICY.max_posts_per_day);
+    expect(store.auditLog.map((a) => a.action)).toContain("brand.policy_proposed");
+    // Re-proposing the same change is a no-op (no audit spam)
+    await upsertPolicy(postDeps(store), AGENT, loosened);
+    expect(store.auditLog.filter((a) => a.action === "brand.policy_proposed")).toHaveLength(1);
+  });
+
+  it("promotion is hash-bound and re-lints open posts; rejection keeps the active policy", async () => {
+    const r = await seed(store);
+    const stricter = { ...STREETCOMP_POLICY, banned_terms: [...STREETCOMP_POLICY.banned_terms, "強積金"] };
+    const proposed = await upsertPolicy(postDeps(store), AGENT, stricter);
+    await expectHttp(ackPolicy(postDeps(store), HUMAN, "streetcomp", { policy_sha256: proposed.active_sha256 }), 409, "STALE_VIEW");
+    await expectHttp(rejectPolicy(postDeps(store), AGENT, "streetcomp", { policy_sha256: proposed.pending_sha256 }), 403, "HUMAN_ONLY");
+
+    const st = await ackPolicy(postDeps(store), HUMAN, "streetcomp", { policy_sha256: proposed.pending_sha256 });
+    expect(st).toMatchObject({ active_sha256: proposed.pending_sha256, pending_sha256: null, acked: true });
+    const post = (await store.getPost(r.post_id))!;
+    expect(post.policy_sha256).toBe(proposed.pending_sha256);
+    expect(JSON.parse(post.lint_json).map((f: { code: string }) => f.code)).toContain("BANNED_TERM");
+
+    const again = await upsertPolicy(postDeps(store), AGENT, STREETCOMP_POLICY);
+    const rejected = await rejectPolicy(postDeps(store), HUMAN, "streetcomp", { policy_sha256: again.pending_sha256 });
+    expect(rejected).toMatchObject({ active_sha256: proposed.pending_sha256, pending_sha256: null });
+    expect(store.auditLog.map((a) => a.action)).toEqual(expect.arrayContaining(["brand.policy_promoted", "brand.policy_rejected"]));
   });
 });

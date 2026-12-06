@@ -10,7 +10,7 @@ import { parseBrandPolicy, policyHash, type BrandPolicy } from "../core/policy";
 import { isOnSlot, slotToUtcIso } from "../core/schedule";
 import { normalizeNewlines } from "../core/text";
 import type { Principal } from "../lib/auth";
-import type { PostRow, Store } from "../store";
+import type { BrandRow, PostRow, Store } from "../store";
 
 export class HttpError extends Error {
   constructor(
@@ -102,8 +102,27 @@ async function brandPolicy(store: Store, brandId: string): Promise<{ policy: Bra
   return { policy: parseBrandPolicy(JSON.parse(b.policy_json)), sha: b.policy_sha256 };
 }
 
-/** Register or update a brand's policy snapshot. Changes are audited so reviewers can see drift. */
-export async function upsertPolicy(deps: PostDeps, principal: Principal, raw: unknown): Promise<{ brand_id: string; policy_sha256: string; changed: boolean }> {
+export interface PolicyState {
+  brand_id: string;
+  /** Policy the gates enforce right now. */
+  active_sha256: string;
+  /** Proposal awaiting a human decision (null if none). */
+  pending_sha256: string | null;
+  /** False until a human has acknowledged the active policy; approvals are blocked meanwhile. */
+  acked: boolean;
+}
+
+function policyState(b: BrandRow): PolicyState {
+  return { brand_id: b.id, active_sha256: b.policy_sha256, pending_sha256: b.pending_policy_sha256, acked: b.policy_acked_at !== null };
+}
+
+/**
+ * Propose a brand policy. The maker never changes the checker's rulebook directly:
+ *  - new brand      -> becomes the active policy, but UNACKNOWLEDGED (approvals blocked until a human acks)
+ *  - same as active -> no-op
+ *  - different      -> stored as the pending proposal (replacing any earlier proposal); active is untouched
+ */
+export async function upsertPolicy(deps: PostDeps, principal: Principal, raw: unknown): Promise<PolicyState> {
   let policy: BrandPolicy;
   try {
     policy = parseBrandPolicy(raw);
@@ -111,24 +130,91 @@ export async function upsertPolicy(deps: PostDeps, principal: Principal, raw: un
     throw new HttpError(400, "BAD_POLICY", e instanceof Error ? e.message : "invalid policy");
   }
   const sha = await policyHash(policy);
-  const existing = await deps.store.getBrand(policy.brand_id);
-  const changed = existing?.policy_sha256 !== sha;
-  if (changed) {
-    const at = deps.now().toISOString();
-    await deps.store.upsertBrandPolicy(
-      { id: policy.brand_id, display_name: policy.display_name, timezone: policy.timezone, policy_json: JSON.stringify(policy), policy_sha256: sha },
-      at,
-    );
-    await deps.store.audit({
-      brand_id: policy.brand_id,
-      post_id: null,
-      actor: actorOf(principal),
-      action: existing ? "brand.policy_changed" : "brand.registered",
-      detail: { from: existing?.policy_sha256 ?? null, to: sha },
-      at,
-    });
+  const at = deps.now().toISOString();
+  const json = JSON.stringify(policy);
+  const row = { id: policy.brand_id, display_name: policy.display_name, timezone: policy.timezone, policy_json: json, policy_sha256: sha };
+
+  if (await deps.store.createBrand(row, at)) {
+    await deps.store.audit({ brand_id: policy.brand_id, post_id: null, actor: actorOf(principal), action: "brand.registered", detail: { policy_sha256: sha }, at });
+  } else {
+    const existing = await deps.store.getBrand(policy.brand_id);
+    if (existing && existing.policy_sha256 !== sha && existing.pending_policy_sha256 !== sha) {
+      await deps.store.proposePolicy(policy.brand_id, json, sha, at);
+      await deps.store.audit({
+        brand_id: policy.brand_id,
+        post_id: null,
+        actor: actorOf(principal),
+        action: "brand.policy_proposed",
+        detail: { active: existing.policy_sha256, proposed: sha, replaced_pending: existing.pending_policy_sha256 },
+        at,
+      });
+    }
   }
-  return { brand_id: policy.brand_id, policy_sha256: sha, changed };
+  const b = await deps.store.getBrand(policy.brand_id);
+  if (!b) throw new HttpError(500, "BRAND_WRITE_FAILED", "brand not persisted");
+  return policyState(b);
+}
+
+/**
+ * Human acknowledges the policy they were shown (hash-bound, like post approval).
+ * If a proposal is pending, `policy_sha256` must equal it and it is promoted to active;
+ * otherwise it must equal the unacknowledged active policy. After promotion, open posts are
+ * re-linted against the new rules (status untouched: the publisher's drift gate still applies).
+ */
+export async function ackPolicy(deps: PostDeps, principal: Principal, brandId: string, body: unknown): Promise<PolicyState> {
+  if (principal.kind !== "human") throw new HttpError(403, "HUMAN_ONLY", "only a human approver can acknowledge a policy");
+  const sha = (body as { policy_sha256?: unknown } | null)?.policy_sha256;
+  if (typeof sha !== "string" || !SHA_RE.test(sha)) throw new HttpError(400, "BAD_HASH", "policy_sha256 required");
+  const b = await deps.store.getBrand(brandId);
+  if (!b) throw new HttpError(404, "BRAND_NOT_FOUND", `brand ${brandId} not registered`);
+
+  const at = deps.now().toISOString();
+  let promoted: BrandPolicy | null = null;
+  if (b.pending_policy_json !== null) {
+    if (b.pending_policy_sha256 !== sha) throw new HttpError(409, "STALE_VIEW", "the proposed policy changed since you loaded it; reload and review again");
+    promoted = parseBrandPolicy(JSON.parse(b.pending_policy_json));
+  } else if (b.policy_acked_at !== null) {
+    throw new HttpError(409, "NOTHING_TO_ACK", "no pending policy and the active policy is already acknowledged");
+  } else if (b.policy_sha256 !== sha) {
+    throw new HttpError(409, "STALE_VIEW", "the policy changed since you loaded it; reload and review again");
+  }
+
+  const ok = await deps.store.ackPolicy(brandId, sha, promoted ? { display_name: promoted.display_name, timezone: promoted.timezone } : null, principal.email, at);
+  if (!ok) throw new HttpError(409, "STALE_VIEW", "policy changed concurrently; reload and review again");
+
+  let relinted = 0;
+  if (promoted) {
+    for (const p of await deps.store.listPosts(brandId, "0000", "9999")) {
+      if (p.status !== "DRAFT" && p.status !== "APPROVED") continue;
+      const lint = lintSegments(JSON.parse(p.segments_json) as Segment[], promoted, { isMadeWithAi: p.is_made_with_ai === 1 });
+      await deps.store.updateLint(p.id, JSON.stringify(lint), sha);
+      relinted++;
+    }
+  }
+  await deps.store.audit({
+    brand_id: brandId,
+    post_id: null,
+    actor: principal.email,
+    action: promoted ? "brand.policy_promoted" : "brand.policy_acknowledged",
+    detail: { from: b.policy_sha256, to: sha, relinted },
+    at,
+  });
+  const after = await deps.store.getBrand(brandId);
+  return policyState(after!);
+}
+
+/** Human rejects the pending proposal; the active policy stays as is. */
+export async function rejectPolicy(deps: PostDeps, principal: Principal, brandId: string, body: unknown): Promise<PolicyState> {
+  if (principal.kind !== "human") throw new HttpError(403, "HUMAN_ONLY", "only a human approver can reject a policy");
+  const sha = (body as { policy_sha256?: unknown } | null)?.policy_sha256;
+  if (typeof sha !== "string" || !SHA_RE.test(sha)) throw new HttpError(400, "BAD_HASH", "policy_sha256 required");
+  const at = deps.now().toISOString();
+  if (!(await deps.store.rejectPendingPolicy(brandId, sha, at))) {
+    throw new HttpError(409, "STALE_VIEW", "no matching pending policy; reload and review again");
+  }
+  await deps.store.audit({ brand_id: brandId, post_id: null, actor: principal.email, action: "brand.policy_rejected", detail: { rejected: sha }, at });
+  const after = await deps.store.getBrand(brandId);
+  return policyState(after!);
 }
 
 export interface IngestResult {
@@ -140,8 +226,11 @@ export interface IngestResult {
   lint: LintFinding[];
 }
 
-/** Agent pushes a weekly batch. Idempotent per (brand, batch_id, client_ref). */
-export async function ingestBatch(deps: PostDeps, principal: Principal, body: unknown): Promise<IngestResult[]> {
+/**
+ * Agent pushes a weekly batch. Idempotent per (brand, batch_id, client_ref).
+ * Posts are linted against the ACTIVE policy; a differing `policy` in the batch only becomes a proposal.
+ */
+export async function ingestBatch(deps: PostDeps, principal: Principal, body: unknown): Promise<{ policy: PolicyState; results: IngestResult[] }> {
   if (principal.kind !== "agent") throw new HttpError(403, "AGENT_ONLY", "batches are submitted by the maker agent");
   const b = (body ?? {}) as Record<string, unknown>;
   if (typeof b.batch_id !== "string" || !/^[\w.-]{1,64}$/.test(b.batch_id)) {
@@ -150,7 +239,8 @@ export async function ingestBatch(deps: PostDeps, principal: Principal, body: un
   if (!Array.isArray(b.posts) || b.posts.length === 0 || b.posts.length > 100) {
     throw new HttpError(400, "BAD_POSTS", "posts must be an array of 1..100");
   }
-  const { brand_id } = await upsertPolicy(deps, principal, b.policy);
+  const pstate = await upsertPolicy(deps, principal, b.policy);
+  const { brand_id } = pstate;
   const { policy, sha: policySha } = await brandPolicy(deps.store, brand_id);
   const now = deps.now();
   const results: IngestResult[] = [];
@@ -208,7 +298,7 @@ export async function ingestBatch(deps: PostDeps, principal: Principal, body: un
     await deps.store.audit({ brand_id, post_id: id, actor: "agent", action: "post.created", content_sha256: sha, detail: { batch_id: b.batch_id, client_ref: clientRef }, at });
     results.push({ client_ref: clientRef, post_id: id, status: "created", scheduled_at: scheduledAt, content_sha256: sha, lint });
   }
-  return results;
+  return { policy: pstate, results };
 }
 
 async function mustGet(store: Store, id: string): Promise<PostRow> {
@@ -271,6 +361,10 @@ export async function approvePost(deps: PostDeps, principal: Principal, id: stri
   if (post.content_sha256 !== sha) throw new HttpError(409, "STALE_VIEW", "content changed since you loaded it; reload and review again");
   if (Date.parse(post.scheduled_at) <= deps.now().getTime()) throw new HttpError(422, "SCHEDULE_IN_PAST", "reschedule before approving");
 
+  const brand = await deps.store.getBrand(post.brand_id);
+  if (brand && brand.policy_acked_at === null) {
+    throw new HttpError(409, "POLICY_UNACKED", "acknowledge the brand policy before approving posts");
+  }
   const { policy } = await brandPolicy(deps.store, post.brand_id);
   const lint = lintSegments(JSON.parse(post.segments_json) as Segment[], policy, { isMadeWithAi: post.is_made_with_ai === 1 });
   if (hasBlocking(lint)) throw new HttpError(422, "LINT_BLOCKING", "P0 lint findings must be fixed first", lint);

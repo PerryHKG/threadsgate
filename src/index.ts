@@ -6,6 +6,7 @@
  *   /api/human/*  Cloudflare Access JWT (checker)      — Access: protected
  *   /oauth/*      Cloudflare Access JWT (checker)      — Access: protected
  *   /media/*      public, content-addressed (Threads fetches images here) — Access: bypass
+ *   /demo/*       public offline simulator demo (in-browser data only)  — Access: bypass
  *   /healthz      public
  */
 import type { Env } from "./env";
@@ -14,6 +15,8 @@ import { D1Store, type Store } from "./store";
 import { ThreadsClient } from "./threads/client";
 import { mediaKey, putMedia, serveMedia } from "./services/media";
 import {
+  ackPolicy,
+  rejectPolicy,
   HttpError,
   approvePost,
   editPost,
@@ -76,6 +79,18 @@ function range(url: URL): { from: string; to: string } {
   return { from: new Date(from).toISOString(), to: new Date(to).toISOString() };
 }
 
+function withUiHeaders(res: Response, connectSrc: string, cache: string): Response {
+  const out = new Response(res.body, res);
+  out.headers.set("cache-control", cache);
+  out.headers.set("x-frame-options", "DENY");
+  out.headers.set("referrer-policy", "no-referrer");
+  out.headers.set(
+    "content-security-policy",
+    `default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src ${connectSrc}; frame-ancestors 'none'; base-uri 'none'`,
+  );
+  return out;
+}
+
 function requireBrand(url: URL): string {
   const b = url.searchParams.get("brand");
   if (!b) throw new HttpError(400, "BRAND_REQUIRED", "?brand= is required");
@@ -90,19 +105,15 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
   if (method === "GET" && pathname.startsWith("/media/")) return serveMedia(env.MEDIA, pathname.slice("/media/".length));
 
   if (method === "GET" && (pathname === "/" || pathname === "/app")) return Response.redirect(new URL("/app/", url).toString(), 302);
+  if (method === "GET" && pathname === "/demo") return Response.redirect(new URL("/demo/", url).toString(), 302);
+  if (method === "GET" && pathname.startsWith("/demo/")) {
+    // Public, data-free demo: the bundle runs DemoApi in the browser; it never calls /api/*.
+    return withUiHeaders(await env.ASSETS.fetch(req), "'none'", "public, max-age=300");
+  }
   if (method === "GET" && pathname.startsWith("/app/")) {
     const viewer = await resolvePrincipal(req, env);
     if (viewer?.kind !== "human") return new Response("Forbidden: approver sign-in required.\n", { status: 403 });
-    const res = await env.ASSETS.fetch(req);
-    const out = new Response(res.body, res);
-    out.headers.set("cache-control", "no-store");
-    out.headers.set("x-frame-options", "DENY");
-    out.headers.set("referrer-policy", "no-referrer");
-    out.headers.set(
-      "content-security-policy",
-      "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
-    );
-    return out;
+    return withUiHeaders(await env.ASSETS.fetch(req), "'self'", "no-store");
   }
 
   const zone = pathname.startsWith("/api/agent/") ? "agent" : pathname.startsWith("/api/human/") || pathname.startsWith("/oauth/") ? "human" : null;
@@ -123,8 +134,8 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
       return json(await putMedia(env.MEDIA, new Uint8Array(await req.arrayBuffer())), 201);
     }
     if (method === "POST" && pathname === "/api/agent/batches") {
-      const results = await ingestBatch(deps, principal, await readJson(req));
-      return json({ results, review_url: `${env.PUBLIC_BASE_URL}/app/` }, 201);
+      const { policy, results } = await ingestBatch(deps, principal, await readJson(req));
+      return json({ policy, results, review_url: `${env.PUBLIC_BASE_URL}/app/` }, 201);
     }
     if (method === "GET" && pathname === "/api/agent/posts") {
       const { from, to } = range(url);
@@ -152,10 +163,21 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
       timezone: b.timezone,
       policy: JSON.parse(b.policy_json),
       policy_sha256: b.policy_sha256,
+      policy_acked: b.policy_acked_at !== null,
+      policy_acked_by: b.policy_acked_by,
+      policy_acked_at: b.policy_acked_at,
+      pending_policy: b.pending_policy_json ? JSON.parse(b.pending_policy_json) : null,
+      pending_policy_sha256: b.pending_policy_sha256,
+      pending_since: b.pending_since,
       threads_username: b.threads_username,
       connected: Boolean(b.token_ciphertext),
       token_expires_at: b.token_expires_at,
     });
+  }
+  const policyAction = /^\/api\/human\/brands\/([\w-]+)\/policy\/(ack|reject)$/.exec(pathname);
+  if (policyAction && method === "POST") {
+    const fn = policyAction[2] === "ack" ? ackPolicy : rejectPolicy;
+    return json(await fn(deps, human, policyAction[1] as string, await readJson(req)));
   }
   if (method === "GET" && pathname === "/api/human/posts") {
     const { from, to } = range(url);

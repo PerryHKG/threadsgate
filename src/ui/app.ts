@@ -41,7 +41,8 @@ const STATUS_LABEL: Record<string, string> = {
 };
 
 const params = new URLSearchParams(location.search);
-const isDemo = params.has("demo") || (globalThis as { THREADSGATE_DEMO?: boolean }).THREADSGATE_DEMO === true;
+const isDemo =
+  params.has("demo") || location.pathname.startsWith("/demo/") || (globalThis as { THREADSGATE_DEMO?: boolean }).THREADSGATE_DEMO === true;
 
 const state: State = {
   api: isDemo ? new DemoApi() : new HttpApi(),
@@ -170,6 +171,22 @@ async function approve(): Promise<void> {
   });
 }
 
+async function decidePolicy(decision: "accept" | "reject" | "ack"): Promise<void> {
+  const b = state.brand;
+  if (!b) return;
+  const sha = decision === "ack" ? b.policy_sha256 : b.pending_policy_sha256;
+  if (!sha) return;
+  if (decision === "accept" && !window.confirm("Accept the proposed policy? It becomes the rulebook every approval and publish is checked against.")) return;
+  if (!confirmDiscard()) return;
+  await run("Policy decision", async () => {
+    if (decision === "reject") await state.api.rejectPolicy(b.id, sha);
+    else await state.api.ackPolicy(b.id, sha);
+    state.brand = await state.api.brand(b.id);
+    await loadWeek();
+    toast(decision === "reject" ? "Proposal rejected — current policy unchanged" : decision === "accept" ? "Policy accepted — posts re-linted" : "Policy acknowledged — approvals unlocked");
+  });
+}
+
 async function simple(action: "revoke" | "reopen"): Promise<void> {
   const p = selected();
   if (!p) return;
@@ -260,6 +277,83 @@ function renderHeader(): HTMLElement {
       h("span", { class: "muted" }, state.me),
     ),
   );
+}
+
+// ---------------------------------------------------------------- render: policy banner
+
+const POLICY_LABEL: Record<string, string> = {
+  display_name: "Display name",
+  timezone: "Timezone",
+  slots: "Posting slots",
+  max_posts_per_day: "Max posts per day",
+  primary_post_max_links: "Links allowed in 1F",
+  reply_link_allowed_domains: "Allowed link domains (replies)",
+  forbidden_link_domains: "Forbidden link domains",
+  banned_terms: "Banned terms",
+  require_ai_label: "Require AI label",
+};
+
+function fmtValue(v: unknown): string {
+  if (Array.isArray(v)) return v.length ? v.join(", ") : "(none)";
+  if (v === undefined || v === null || v === "") return "(unset)";
+  return String(v);
+}
+
+function policyDiff(from: Record<string, unknown>, to: Record<string, unknown>): { key: string; from: string; to: string }[] {
+  const keys = [...new Set([...Object.keys(from), ...Object.keys(to)])].filter((k) => k !== "brand_id");
+  return keys.filter((k) => JSON.stringify(from[k]) !== JSON.stringify(to[k])).map((k) => ({ key: k, from: fmtValue(from[k]), to: fmtValue(to[k]) }));
+}
+
+function renderPolicyBanner(): HTMLElement | null {
+  const b = state.brand;
+  if (!b) return null;
+  if (b.pending_policy && b.pending_policy_sha256) {
+    const rows = policyDiff(b.policy as unknown as Record<string, unknown>, b.pending_policy as unknown as Record<string, unknown>);
+    return h(
+      "section",
+      { class: "policybanner pending", role: "region", "aria-label": "Pending policy change" },
+      h(
+        "div",
+        { class: "policyhead" },
+        h("strong", null, "Policy change proposed by the maker agent"),
+        h("span", { class: "muted small" }, "Not enforced until you accept. Lint and approvals still use the current policy."),
+      ),
+      h(
+        "table",
+        { class: "policydiff" },
+        h("thead", null, h("tr", null, h("th", null, "Rule"), h("th", null, "Current"), h("th", null, "Proposed"))),
+        h("tbody", null, ...rows.map((r) => h("tr", null, h("td", null, POLICY_LABEL[r.key] ?? r.key), h("td", { class: "from" }, r.from), h("td", { class: "to" }, r.to)))),
+      ),
+      h(
+        "div",
+        { class: "row" },
+        h("code", { class: "sha", title: b.pending_policy_sha256 }, `sha256 ${b.pending_policy_sha256.slice(0, 12)}…`),
+        h("button", { class: "ghost", onclick: () => void decidePolicy("reject"), disabled: state.busy }, "Reject change"),
+        h("button", { class: "primary", onclick: () => void decidePolicy("accept"), disabled: state.busy }, "Accept change"),
+      ),
+    );
+  }
+  if (!b.policy_acked) {
+    const rows = Object.entries(b.policy).filter(([k]) => k !== "brand_id");
+    return h(
+      "section",
+      { class: "policybanner unacked", role: "region", "aria-label": "Policy acknowledgement required" },
+      h(
+        "div",
+        { class: "policyhead" },
+        h("strong", null, "Acknowledge this brand's policy before approving posts"),
+        h("span", { class: "muted small" }, "Registered by the maker agent. Every approval and publish is checked against these rules."),
+      ),
+      h("table", { class: "policydiff" }, h("tbody", null, ...rows.map(([k, v]) => h("tr", null, h("td", null, POLICY_LABEL[k] ?? k), h("td", { class: "to" }, fmtValue(v)))))),
+      h(
+        "div",
+        { class: "row" },
+        h("code", { class: "sha", title: b.policy_sha256 }, `sha256 ${b.policy_sha256.slice(0, 12)}…`),
+        h("button", { class: "primary", onclick: () => void decidePolicy("ack"), disabled: state.busy }, "Acknowledge policy"),
+      ),
+    );
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------- render: queue
@@ -564,6 +658,7 @@ function fillLint(box: HTMLElement, findings: LintFinding[]): void {
 function renderDecision(p: Post, dirty: boolean, liveLint: LintFinding[]): HTMLElement {
   const bar = h("div", { class: "decision", id: "decision" });
   const blocking = hasBlocking(liveLint);
+  const unacked = state.brand ? !state.brand.policy_acked : false;
   if (dirty) {
     append(bar, [
       h("div", { class: "muted small" }, "Unsaved edits. Save to issue a new content hash, then approve."),
@@ -597,8 +692,13 @@ function renderDecision(p: Post, dirty: boolean, liveLint: LintFinding[]): HTMLE
           h("button", { class: "ghost", onclick: () => void simple("revoke"), disabled: state.busy }, "Reject"),
           h(
             "button",
-            { class: "primary approve", onclick: () => void approve(), disabled: blocking || state.busy, title: blocking ? "Fix P0 findings first" : "" },
-            blocking ? "Fix P0 to approve" : "Approve exactly this",
+            {
+              class: "primary approve",
+              onclick: () => void approve(),
+              disabled: blocking || unacked || state.busy,
+              title: unacked ? "Acknowledge the brand policy first" : blocking ? "Fix P0 findings first" : "",
+            },
+            unacked ? "Acknowledge policy first" : blocking ? "Fix P0 to approve" : "Approve exactly this",
           ),
         ),
       ]);
@@ -649,7 +749,7 @@ function renderLive(): void {
 function render(): void {
   clear(root);
   root.className = state.busy ? "busy" : "";
-  append(root, [renderHeader(), h("main", { class: "layout" }, renderQueue(), renderPreview(), renderEditor())]);
+  append(root, [renderHeader(), renderPolicyBanner(), h("main", { class: "layout" }, renderQueue(), renderPreview(), renderEditor())]);
 }
 
 // ---------------------------------------------------------------- boot

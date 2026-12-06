@@ -129,3 +129,15 @@ textarea.seg:read-only { background: #f3f2ee; color: var(--muted); }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 .toast.err { background: var(--err); }
 .fatal { max-width: 520px; margin: 80px auto; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 24px; }
+
+/* Policy proposals: the maker cannot change the checker's rulebook without a human decision */
+.policybanner { margin: 14px 18px 0; padding: 12px 14px; border-radius: var(--radius); border: 1px solid #e6c36a; background: #fff8e1; display: flex; flex-direction: column; gap: 10px; }
+.policybanner.unacked { border-color: #9fbdf5; background: #eef4ff; }
+.policyhead { display: flex; flex-direction: column; gap: 2px; }
+.policydiff { border-collapse: collapse; font-size: 13px; width: 100%; max-width: 760px; }
+.policydiff th, .policydiff td { text-align: left; padding: 4px 10px 4px 0; border-bottom: 1px solid rgba(0, 0, 0, 0.06); vertical-align: top; }
+.policydiff th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.policydiff td.from { color: var(--muted); text-decoration: line-through; }
+.policydiff td.to { font-weight: 600; }
+.policybanner .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.policybanner .row .sha { margin-right: auto; }

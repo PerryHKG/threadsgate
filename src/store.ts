@@ -18,6 +18,11 @@ export interface BrandRow {
   token_iv: string | null;
   token_expires_at: string | null;
   token_refreshed_at: string | null;
+  pending_policy_json: string | null;
+  pending_policy_sha256: string | null;
+  pending_since: string | null;
+  policy_acked_by: string | null;
+  policy_acked_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -76,7 +81,17 @@ export interface ContentUpdate {
 
 export interface Store {
   getBrand(id: string): Promise<BrandRow | null>;
-  upsertBrandPolicy(b: Pick<BrandRow, "id" | "display_name" | "timezone" | "policy_json" | "policy_sha256">, now: string): Promise<void>;
+  /** Create a brand whose active policy is not yet acknowledged by a human. No-op if it exists. */
+  createBrand(b: Pick<BrandRow, "id" | "display_name" | "timezone" | "policy_json" | "policy_sha256">, now: string): Promise<boolean>;
+  /** Record a proposed policy; the active policy is untouched until a human acknowledges it. */
+  proposePolicy(id: string, policyJson: string, sha: string, now: string): Promise<void>;
+  /**
+   * Hash-bound acknowledgement. Promotes the pending policy when `sha` equals it, or
+   * acknowledges an unacknowledged active policy when there is no pending one.
+   */
+  ackPolicy(id: string, sha: string, promoted: { display_name: string; timezone: string } | null, by: string, at: string): Promise<boolean>;
+  rejectPendingPolicy(id: string, sha: string, at: string): Promise<boolean>;
+  updateLint(postId: string, lintJson: string, policySha: string): Promise<void>;
   setBrandToken(
     id: string,
     t: { token_ciphertext: string; token_iv: string; token_expires_at: string; token_refreshed_at: string; threads_user_id?: string; threads_username?: string | null },
@@ -115,19 +130,61 @@ export class D1Store implements Store {
     return this.db.prepare("SELECT * FROM brands WHERE id = ?").bind(id).first<BrandRow>();
   }
 
-  async upsertBrandPolicy(
+  async createBrand(
     b: Pick<BrandRow, "id" | "display_name" | "timezone" | "policy_json" | "policy_sha256">,
     now: string,
-  ): Promise<void> {
-    await this.db
+  ): Promise<boolean> {
+    const r = await this.db
       .prepare(
         `INSERT INTO brands (id, display_name, timezone, policy_json, policy_sha256, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET display_name = excluded.display_name, timezone = excluded.timezone,
-           policy_json = excluded.policy_json, policy_sha256 = excluded.policy_sha256, updated_at = excluded.updated_at`,
+         VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
       )
       .bind(b.id, b.display_name, b.timezone, b.policy_json, b.policy_sha256, now, now)
       .run();
+    return r.meta.changes === 1;
+  }
+
+  async proposePolicy(id: string, policyJson: string, sha: string, now: string): Promise<void> {
+    await this.db
+      .prepare("UPDATE brands SET pending_policy_json = ?, pending_policy_sha256 = ?, pending_since = ?, updated_at = ? WHERE id = ?")
+      .bind(policyJson, sha, now, now, id)
+      .run();
+  }
+
+  async ackPolicy(id: string, sha: string, promoted: { display_name: string; timezone: string } | null, by: string, at: string): Promise<boolean> {
+    const r = promoted
+      ? await this.db
+          .prepare(
+            `UPDATE brands SET policy_json = pending_policy_json, policy_sha256 = pending_policy_sha256,
+               display_name = ?, timezone = ?, pending_policy_json = NULL, pending_policy_sha256 = NULL, pending_since = NULL,
+               policy_acked_by = ?, policy_acked_at = ?, updated_at = ?
+             WHERE id = ? AND pending_policy_sha256 = ?`,
+          )
+          .bind(promoted.display_name, promoted.timezone, by, at, at, id, sha)
+          .run()
+      : await this.db
+          .prepare(
+            `UPDATE brands SET policy_acked_by = ?, policy_acked_at = ?, updated_at = ?
+             WHERE id = ? AND pending_policy_sha256 IS NULL AND policy_acked_at IS NULL AND policy_sha256 = ?`,
+          )
+          .bind(by, at, at, id, sha)
+          .run();
+    return r.meta.changes === 1;
+  }
+
+  async rejectPendingPolicy(id: string, sha: string, at: string): Promise<boolean> {
+    const r = await this.db
+      .prepare(
+        `UPDATE brands SET pending_policy_json = NULL, pending_policy_sha256 = NULL, pending_since = NULL, updated_at = ?
+         WHERE id = ? AND pending_policy_sha256 = ?`,
+      )
+      .bind(at, id, sha)
+      .run();
+    return r.meta.changes === 1;
+  }
+
+  async updateLint(postId: string, lintJson: string, policySha: string): Promise<void> {
+    await this.db.prepare("UPDATE posts SET lint_json = ?, policy_sha256 = ? WHERE id = ?").bind(lintJson, policySha, postId).run();
   }
 
   async setBrandToken(

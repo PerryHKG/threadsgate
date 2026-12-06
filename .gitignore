@@ -11,3 +11,4 @@ pipeline/runs/*
 !pipeline/runs/.gitkeep
 coverage/
 public/app/app.js
+public/demo/

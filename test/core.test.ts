@@ -175,3 +175,23 @@ describe("crypto", () => {
     expect(timingSafeEqual("abc", "abcd")).toBe(false);
   });
 });
+
+describe("ThreadsClient workerd fetch binding", () => {
+  it("invokes injected/global fetch without binding ThreadsClient as `this`", async () => {
+    const { ThreadsClient } = await import("../src/threads/client");
+    const strictFetch = async function (this: unknown): Promise<Response> {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError("Illegal invocation: function called with incorrect `this` reference.");
+      }
+      return new Response(JSON.stringify({ id: "123", username: "streetcomp" }), { status: 200 });
+    } as typeof fetch;
+
+    const client = new ThreadsClient(
+      { graphBase: "https://graph.threads.com/v1.0", oauthBase: "https://graph.threads.com", appId: "1", appSecret: "s" },
+      strictFetch,
+    );
+    const me = await client.me("tok");
+    expect(me).toEqual({ id: "123", username: "streetcomp" });
+  });
+});
+

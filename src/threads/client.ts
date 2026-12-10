@@ -39,11 +39,12 @@ export interface CreateContainerParams {
 export class ThreadsClient {
   constructor(
     private readonly cfg: ThreadsConfig,
-    private readonly fetcher: typeof fetch = fetch,
+    private readonly fetcher: typeof fetch = (input, init) => fetch(input, init),
   ) {}
 
   private async call<T>(url: string, init?: RequestInit): Promise<T> {
-    const res = await this.fetcher(url, init);
+    const fetcher = this.fetcher;
+    const res = await fetcher(url, init);
     let body: unknown = null;
     try {
       body = await res.json();

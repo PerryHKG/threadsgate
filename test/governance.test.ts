@@ -115,6 +115,23 @@ describe("maker-checker: ingest, edit, approve", () => {
     expect((await reopenPost(postDeps(store), HUMAN, r.post_id)).status).toBe("DRAFT");
     await expectHttp(revokePost(postDeps(store), AGENT, r.post_id), 403, "HUMAN_ONLY");
   });
+
+  it("lets human approver reschedule to any custom HH:MM slot (e.g. London/NYC hours) while restricting agent to policy slots", async () => {
+    const r = await seed(store, [ONE_F, TWO_F], "19:30", "2026-12-11");
+    // Agent cannot move draft off brand policy slots
+    await expectHttp(editPost(postDeps(store), AGENT, r.post_id, { local_date: "2026-12-11", slot: "20:30" }), 422, "SLOT_NOT_ALLOWED");
+
+    // Human approves, then reschedules to 20:30 HKT (12:30 GMT London lunch): voids approval cleanly & logs schedule shift
+    await approvePost(postDeps(store), HUMAN, r.post_id, { content_sha256: r.content_sha256 });
+    const moved = await editPost(postDeps(store), HUMAN, r.post_id, { local_date: "2026-12-11", slot: "20:30" });
+    expect(moved.status).toBe("DRAFT");
+    expect(moved.approved_sha256).toBeNull();
+    expect(moved.scheduled_at).toBe("2026-12-11T12:30:00.000Z");
+
+    // Past or malformed schedule still rejected for human
+    await expectHttp(editPost(postDeps(store), HUMAN, r.post_id, { local_date: "2026-12-01", slot: "20:30" }), 422, "SCHEDULE_IN_PAST");
+    await expectHttp(editPost(postDeps(store), HUMAN, r.post_id, { local_date: "bad-date", slot: "25:99" }), 400, "BAD_SCHEDULE");
+  });
 });
 
 describe("publisher", () => {

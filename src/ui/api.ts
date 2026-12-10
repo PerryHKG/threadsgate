@@ -6,6 +6,7 @@
 import { canonicalPostHash, type MediaRef, type Segment } from "../core/hash";
 import { hasBlocking, lintSegments, type LintFinding } from "../core/lint";
 import { policyHash, type BrandPolicy } from "../core/policy";
+import { slotToUtcIso, utcToLocal } from "../core/schedule";
 import { STREETCOMP_DEMO_POLICY, demoPosts } from "./demo-data";
 
 export type Status = "DRAFT" | "APPROVED" | "PUBLISHING" | "PUBLISHED" | "FAILED" | "RECONCILE_MISMATCH" | "REVOKED";
@@ -60,6 +61,9 @@ export interface Patch {
   segments?: Segment[];
   is_made_with_ai?: boolean;
   topic_tag?: string | null;
+  local_date?: string;
+  slot?: string;
+  scheduled_at?: string;
 }
 
 export class ApiError extends Error {
@@ -217,6 +221,23 @@ export class DemoApi implements Api {
     const p = await this.get(id);
     if (!["DRAFT", "APPROVED", "REVOKED", "FAILED"].includes(p.status)) throw new ApiError(409, "NOT_EDITABLE", `post is ${p.status}`);
     const wasApproved = p.status === "APPROVED";
+    const scheduleFrom = p.scheduled_at;
+    if (patch.local_date !== undefined || patch.slot !== undefined) {
+      const cur = utcToLocal(p.scheduled_at, this.policy.timezone);
+      const nextDate = patch.local_date ?? cur.date;
+      const nextSlot = patch.slot ?? cur.time;
+      let iso: string;
+      try {
+        iso = slotToUtcIso(nextDate, nextSlot, this.policy.timezone);
+      } catch {
+        throw new ApiError(400, "BAD_SCHEDULE", "invalid calendar date or slot");
+      }
+      if (Date.parse(iso) <= Date.now()) throw new ApiError(422, "SCHEDULE_IN_PAST", `schedule ${iso} is in the past`);
+      p.scheduled_at = iso;
+    } else if (patch.scheduled_at !== undefined) {
+      if (Date.parse(patch.scheduled_at) <= Date.now()) throw new ApiError(422, "SCHEDULE_IN_PAST", "schedule is in the past");
+      p.scheduled_at = new Date(patch.scheduled_at).toISOString();
+    }
     if (patch.segments) p.segments = patch.segments;
     if (patch.is_made_with_ai !== undefined) p.is_made_with_ai = patch.is_made_with_ai;
     if (patch.topic_tag !== undefined) p.topic_tag = patch.topic_tag;
@@ -226,7 +247,12 @@ export class DemoApi implements Api {
     p.status = "DRAFT";
     p.approved_sha256 = p.approved_by = p.approved_at = null;
     p.updated_at = new Date().toISOString();
-    this.audit_(p, wasApproved ? "post.edited_approval_voided" : "post.edited", { from, to: p.content_sha256 });
+    this.audit_(p, wasApproved ? "post.edited_approval_voided" : "post.edited", {
+      from,
+      to: p.content_sha256,
+      schedule_from: scheduleFrom,
+      schedule_to: p.scheduled_at,
+    });
     return this.clone(p);
   }
   async approve(id: string, sha: string) {

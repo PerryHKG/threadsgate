@@ -67,16 +67,29 @@ function parseTopicTag(v: unknown): string | null {
   return v;
 }
 
-function resolveSchedule(input: Record<string, unknown>, policy: BrandPolicy, now: Date): string {
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+function resolveSchedule(input: Record<string, unknown>, policy: BrandPolicy, now: Date, enforcePolicySlots: boolean, fallbackIso?: string): string {
   let iso: string;
-  if (typeof input.local_date === "string" && typeof input.slot === "string") {
-    if (!policy.slots.includes(input.slot)) {
-      throw new HttpError(422, "SLOT_NOT_ALLOWED", `slot ${input.slot} is not one of ${policy.slots.join(", ")}`);
+  if (input.local_date !== undefined || input.slot !== undefined) {
+    const fb = fallbackIso ? slotFromExisting(fallbackIso, policy.timezone) : null;
+    const localDate = input.local_date !== undefined ? input.local_date : fb?.date;
+    const slot = input.slot !== undefined ? input.slot : fb?.time;
+    if (typeof localDate !== "string" || !DATE_RE.test(localDate) || typeof slot !== "string" || !TIME_RE.test(slot)) {
+      throw new HttpError(400, "BAD_SCHEDULE", "local_date must be YYYY-MM-DD and slot must be HH:MM (00:00–23:59)");
     }
-    iso = slotToUtcIso(input.local_date, input.slot, policy.timezone);
+    if (enforcePolicySlots && !policy.slots.includes(slot)) {
+      throw new HttpError(422, "SLOT_NOT_ALLOWED", `slot ${slot} is not one of ${policy.slots.join(", ")}`);
+    }
+    try {
+      iso = slotToUtcIso(localDate, slot, policy.timezone);
+    } catch {
+      throw new HttpError(400, "BAD_SCHEDULE", "invalid calendar date or slot");
+    }
   } else if (typeof input.scheduled_at === "string" && !Number.isNaN(Date.parse(input.scheduled_at))) {
     iso = new Date(input.scheduled_at).toISOString();
-    if (!isOnSlot(iso, policy.slots, policy.timezone)) {
+    if (enforcePolicySlots && !isOnSlot(iso, policy.slots, policy.timezone)) {
       throw new HttpError(422, "SLOT_NOT_ALLOWED", `scheduled_at does not land on a brand slot (${policy.timezone})`);
     }
   } else {
@@ -84,6 +97,12 @@ function resolveSchedule(input: Record<string, unknown>, policy: BrandPolicy, no
   }
   if (Date.parse(iso) <= now.getTime()) throw new HttpError(422, "SCHEDULE_IN_PAST", `schedule ${iso} is in the past`);
   return iso;
+}
+
+function slotFromExisting(iso: string, timeZone: string): { date: string; time: string } {
+  const date = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(iso));
+  const time = new Intl.DateTimeFormat("en-GB", { timeZone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(iso));
+  return { date, time };
 }
 
 async function checkMedia(deps: PostDeps, segments: Segment[]): Promise<void> {
@@ -267,7 +286,7 @@ export async function ingestBatch(deps: PostDeps, principal: Principal, body: un
     await checkMedia(deps, segments);
     const isAi = Boolean(p.is_made_with_ai ?? policy.require_ai_label);
     const topic = parseTopicTag(p.topic_tag);
-    const scheduledAt = resolveSchedule(p, policy, now);
+    const scheduledAt = resolveSchedule(p, policy, now, true);
     const lint = lintSegments(segments, policy, { isMadeWithAi: isAi });
     const sha = await canonicalPostHash({ brand_id, segments, is_made_with_ai: isAi, topic_tag: topic });
     const at = now.toISOString();
@@ -322,7 +341,8 @@ export async function editPost(deps: PostDeps, principal: Principal, id: string,
   if (b.segments !== undefined) await checkMedia(deps, segments);
   const isAi = b.is_made_with_ai !== undefined ? Boolean(b.is_made_with_ai) : post.is_made_with_ai === 1;
   const topic = b.topic_tag !== undefined ? parseTopicTag(b.topic_tag) : post.topic_tag;
-  const scheduledAt = b.local_date !== undefined || b.scheduled_at !== undefined ? resolveSchedule(b, policy, now) : post.scheduled_at;
+  const hasSchedulePatch = b.local_date !== undefined || b.slot !== undefined || b.scheduled_at !== undefined;
+  const scheduledAt = hasSchedulePatch ? resolveSchedule(b, policy, now, principal.kind === "agent", post.scheduled_at) : post.scheduled_at;
 
   const lint = lintSegments(segments, policy, { isMadeWithAi: isAi });
   const sha = await canonicalPostHash({ brand_id: post.brand_id, segments, is_made_with_ai: isAi, topic_tag: topic });

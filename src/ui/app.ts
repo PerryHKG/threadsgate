@@ -4,16 +4,18 @@
  */
 import type { Segment } from "../core/hash";
 import { hasBlocking, lintSegments, type LintFinding } from "../core/lint";
-import { utcToLocal } from "../core/schedule";
+import { slotToUtcIso, utcToLocal } from "../core/schedule";
 import { THREADS_MAX_CHARS, countThreadsChars, linkRanges, normalizeNewlines } from "../core/text";
 import { ApiError, DemoApi, HttpApi, type Api, type AuditItem, type Brand, type Post } from "./api";
 import { append, clear, h, icon } from "./dom";
-import { addDays, defaultWeekStart, weekRange } from "./week";
+import { addDays, defaultWeekStart, mondayOf, weekRange } from "./week";
 
 interface Draft {
   segments: Segment[];
   is_made_with_ai: boolean;
   topic_tag: string | null;
+  local_date: string;
+  slot: string;
 }
 
 interface State {
@@ -63,18 +65,44 @@ const root = document.getElementById("app") as HTMLElement;
 
 const selected = (): Post | null => state.posts.find((p) => p.id === state.selectedId) ?? null;
 
+function tz(): string {
+  return state.brand?.timezone ?? "Asia/Hong_Kong";
+}
+
 function draftOf(p: Post): Draft {
-  return { segments: JSON.parse(JSON.stringify(p.segments)) as Segment[], is_made_with_ai: p.is_made_with_ai, topic_tag: p.topic_tag };
+  const { date, time } = utcToLocal(p.scheduled_at, tz());
+  return {
+    segments: JSON.parse(JSON.stringify(p.segments)) as Segment[],
+    is_made_with_ai: p.is_made_with_ai,
+    topic_tag: p.topic_tag,
+    local_date: date,
+    slot: time,
+  };
+}
+
+function draftScheduledIso(d: Draft): string | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(d.local_date) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(d.slot)) return null;
+  try {
+    return slotToUtcIso(d.local_date, d.slot, tz());
+  } catch {
+    return null;
+  }
+}
+
+function worldClocks(iso: string): string {
+  const dt = new Date(iso);
+  const fmtZone = (zone: string, label: string) => {
+    const wk = new Intl.DateTimeFormat("en-GB", { timeZone: zone, weekday: "short" }).format(dt);
+    const tm = new Intl.DateTimeFormat("en-GB", { timeZone: zone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(dt);
+    return `${label} ${wk} ${tm}`;
+  };
+  return `${fmtZone("Europe/London", "LDN")} · ${fmtZone("America/New_York", "NYC")}`;
 }
 
 function isDirty(): boolean {
   const p = selected();
   if (!p || !state.draft) return false;
   return JSON.stringify(draftOf(p)) !== JSON.stringify(state.draft);
-}
-
-function tz(): string {
-  return state.brand?.timezone ?? "Asia/Hong_Kong";
 }
 
 function localParts(iso: string): { date: string; time: string; weekday: string } {
@@ -140,7 +168,7 @@ async function selectPost(id: string | null): Promise<void> {
 }
 
 function replacePost(p: Post): void {
-  state.posts = state.posts.map((x) => (x.id === p.id ? p : x));
+  state.posts = state.posts.map((x) => (x.id === p.id ? p : x)).sort((a, b) => a.scheduled_at.localeCompare(b.scheduled_at));
 }
 
 async function save(): Promise<void> {
@@ -149,14 +177,31 @@ async function save(): Promise<void> {
   const wasApproved = p.status === "APPROVED";
   if (wasApproved && !window.confirm("This post is approved. Saving will void the approval and it will need re-approval. Continue?")) return;
   await run("Save", async () => {
+    const orig = draftOf(p);
+    const schedChanged = state.draft!.local_date !== orig.local_date || state.draft!.slot !== orig.slot;
     const updated = await state.api.patch(p.id, {
       segments: state.draft!.segments.map((s) => ({ ...s, text: normalizeNewlines(s.text) })),
       is_made_with_ai: state.draft!.is_made_with_ai,
       topic_tag: state.draft!.topic_tag,
+      ...(schedChanged ? { local_date: state.draft!.local_date, slot: state.draft!.slot } : {}),
     });
-    replacePost(updated);
-    await selectPost(updated.id);
-    toast(wasApproved ? "Saved — approval voided, review again" : "Saved — new content hash issued");
+    const newMonday = mondayOf(localParts(updated.scheduled_at).date);
+    state.selectedId = updated.id;
+    if (newMonday !== state.weekStart) {
+      state.weekStart = newMonday;
+      await loadWeek();
+    } else {
+      replacePost(updated);
+      await selectPost(updated.id);
+    }
+    const lp = localParts(updated.scheduled_at);
+    toast(
+      wasApproved
+        ? `Saved (${lp.weekday} ${lp.date} ${lp.time}) — approval voided, approve again`
+        : schedChanged
+          ? `Rescheduled to ${lp.weekday} ${lp.date} · ${lp.time}`
+          : "Saved — new content hash issued",
+    );
   });
 }
 
@@ -434,7 +479,7 @@ function renderPreview(): HTMLElement {
     return h("section", { class: "stage" }, phone);
   }
   const username = state.brand?.threads_username ?? state.brand?.id ?? "brand";
-  const when = localParts(p.scheduled_at);
+  const when = localParts(draftScheduledIso(d) ?? p.scheduled_at);
   const feed = h("div", { class: "feed" });
   d.segments.forEach((seg, i) => {
     const last = i === d.segments.length - 1;
@@ -490,6 +535,9 @@ function renderEditor(): HTMLElement {
   const editable = EDITABLE.has(p.status);
   const liveLint = lintSegments(d.segments, state.brand.policy, { isMadeWithAi: d.is_made_with_ai });
   const dirty = isDirty();
+  const previewIso = draftScheduledIso(d) ?? p.scheduled_at;
+  const previewParts = localParts(previewIso);
+  const inPast = Date.parse(previewIso) <= Date.now();
 
   // Header
   append(panel, [
@@ -497,12 +545,65 @@ function renderEditor(): HTMLElement {
       "div",
       { class: "panelhead" },
       h("span", { class: `pill s-${p.status.toLowerCase()}` }, STATUS_LABEL[p.status] ?? p.status),
-      h("strong", null, `${localParts(p.scheduled_at).weekday} ${localParts(p.scheduled_at).date} · ${localParts(p.scheduled_at).time}`),
+      h("strong", { id: "schedlabel" }, `${previewParts.weekday} ${previewParts.date} · ${previewParts.time}`),
       h("span", { class: "muted small" }, tz()),
+      inPast && editable && h("span", { class: "pill p0" }, "Past time"),
     ),
   ]);
+  if (editable) {
+    append(panel, [
+      h(
+        "div",
+        { class: "schedbox", role: "group", "aria-label": "Publish schedule" },
+        h(
+          "div",
+          { class: "schedrow" },
+          h("input", {
+            type: "date",
+            value: d.local_date,
+            "aria-label": "Publish date",
+            onchange: (e: Event) => {
+              d.local_date = (e.target as HTMLInputElement).value;
+              render();
+            },
+          }),
+          h("input", {
+            type: "time",
+            step: "60",
+            value: d.slot,
+            "aria-label": "Publish time",
+            onchange: (e: Event) => {
+              d.slot = (e.target as HTMLInputElement).value.slice(0, 5);
+              render();
+            },
+          }),
+          h("span", { class: "worldclock", title: "Equivalent local times in London and New York" }, worldClocks(previewIso)),
+        ),
+        state.brand.policy.slots.length > 0 &&
+          h(
+            "div",
+            { class: "schedslots" },
+            h("span", { class: "muted small" }, "Preset slots:"),
+            ...state.brand.policy.slots.map((slot) =>
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: `slotbtn ${d.slot === slot ? "active" : "ghost"}`,
+                  onclick: () => {
+                    d.slot = slot;
+                    render();
+                  },
+                },
+                slot,
+              ),
+            ),
+          ),
+      ),
+    ]);
+  }
   if (p.status === "APPROVED" && editable) {
-    append(panel, [h("div", { class: "note warn" }, "Approved. Any edit you save voids the approval.")]);
+    append(panel, [h("div", { class: "note warn" }, "Approved. Any edit or schedule change you save voids the approval.")]);
   }
   if (p.last_error) append(panel, [h("div", { class: "note err" }, p.last_error)]);
 

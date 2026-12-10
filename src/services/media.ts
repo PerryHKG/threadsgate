@@ -29,14 +29,28 @@ export async function putMedia(bucket: R2Bucket, data: Uint8Array): Promise<{ sh
 
 const FILE_RE = /^([a-f0-9]{64})\.(png|jpg|webp)$/;
 
-export async function serveMedia(bucket: R2Bucket, file: string): Promise<Response> {
+export async function serveMedia(bucket: R2Bucket, file: string, headOnly = false): Promise<Response> {
   const m = FILE_RE.exec(file);
   if (!m) return new Response("not found", { status: 404 });
+  if (headOnly) {
+    const meta = await bucket.head(`media/${file}`);
+    if (!meta) return new Response(null, { status: 404 });
+    return new Response(null, {
+      headers: {
+        "content-type": CONTENT_TYPES[m[2] as ImageExt],
+        "content-length": String(meta.size),
+        "cache-control": "public, max-age=31536000, immutable",
+        etag: meta.httpEtag,
+        "x-content-type-options": "nosniff",
+      },
+    });
+  }
   const obj = await bucket.get(`media/${file}`);
   if (!obj) return new Response("not found", { status: 404 });
   return new Response(obj.body, {
     headers: {
       "content-type": CONTENT_TYPES[m[2] as ImageExt],
+      "content-length": String(obj.size),
       "cache-control": "public, max-age=31536000, immutable",
       etag: obj.httpEtag,
       "x-content-type-options": "nosniff",

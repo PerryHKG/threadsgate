@@ -102,7 +102,9 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
   const method = req.method;
 
   if (pathname === "/healthz") return json({ ok: true });
-  if (method === "GET" && pathname.startsWith("/media/")) return serveMedia(env.MEDIA, pathname.slice("/media/".length));
+  if ((method === "GET" || method === "HEAD") && pathname.startsWith("/media/")) {
+    return serveMedia(env.MEDIA, pathname.slice("/media/".length), method === "HEAD");
+  }
 
   if (method === "GET" && (pathname === "/" || pathname === "/app")) return Response.redirect(new URL("/app/", url).toString(), 302);
   if (method === "GET" && pathname === "/demo") return Response.redirect(new URL("/demo/", url).toString(), 302);

@@ -195,3 +195,20 @@ describe("ThreadsClient workerd fetch binding", () => {
   });
 });
 
+describe("serveMedia HTTP HEAD support", () => {
+  it("serves 200 with Content-Type and Content-Length on HEAD probes for Meta media crawlers", async () => {
+    const { serveMedia } = await import("../src/services/media");
+    const sha = "a".repeat(64);
+    const fakeBucket = {
+      head: async (key: string) => (key === `media/${sha}.png` ? { size: 68743, httpEtag: '"etag-1"' } : null),
+      get: async () => {
+        throw new Error("HEAD must not stream R2 body");
+      },
+    } as unknown as R2Bucket;
+    const res = await serveMedia(fakeBucket, `${sha}.png`, true);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("content-length")).toBe("68743");
+  });
+});
+

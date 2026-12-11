@@ -97,7 +97,7 @@ def inspect_metadata_markers(data: bytes, ext: str) -> list[str]:
     return detected
 
 
-def strip_with_pillow(src: Path, dst: Path) -> bool:
+def strip_with_pillow(src: Path, dst: Path, *, screencap: bool = False, max_width: int = 1080) -> bool:
     """Attempt raw pixel-tuple reconstruction via Pillow. Return False if PIL unavailable."""
     try:
         from PIL import Image, ImageOps  # type: ignore
@@ -109,6 +109,19 @@ def strip_with_pillow(src: Path, dst: Path) -> bool:
             transposed = ImageOps.exif_transpose(img)
         except Exception:
             transposed = img.copy()
+
+        if screencap:
+            w, h = transposed.size
+            if w >= 200 and h >= 200:
+                dx = max(1, round(w * 0.008))
+                dy = max(1, round(h * 0.008))
+                transposed = transposed.crop((dx, dy, w - dx, h - dy))
+            cw, ch = transposed.size
+            target_w = min(max_width, cw) if cw > max_width else (cw - 2 if cw > 400 else cw)
+            target_h = max(1, round(ch * (target_w / cw)))
+            resample_fn = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+            transposed = transposed.resize((target_w, target_h), resample=resample_fn)
+
         ext = dst.suffix.lower()
         if ext in {".jpg", ".jpeg"}:
             if transposed.mode in {"RGBA", "LA"} or (
@@ -121,7 +134,7 @@ def strip_with_pillow(src: Path, dst: Path) -> bool:
             else:
                 rgb = transposed.convert("RGB")
                 clean = Image.frombytes("RGB", rgb.size, rgb.tobytes())
-            clean.save(dst, format="JPEG", quality=92, optimize=True, progressive=True)
+            clean.save(dst, format="JPEG", quality=91 if screencap else 92, optimize=True, progressive=True)
         elif ext == ".png":
             mode = transposed.mode if transposed.mode in {"RGB", "RGBA", "L", "LA"} else "RGBA"
             converted = transposed.convert(mode)
@@ -202,9 +215,13 @@ def strip_binary_fallback(src: Path, dst: Path) -> None:
         raise ValueError(f"Unsupported image extension: {ext}. Expected .jpg, .jpeg, or .png.")
 
 
-def sanitize_file(src: Path, dst: Path) -> str:
+def sanitize_file(src: Path, dst: Path, *, screencap: bool = False, max_width: int = 1080) -> str:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    engine = "pillow-pixel-rebuild" if strip_with_pillow(src, dst) else "stdlib-chunk-sanitizer"
+    if strip_with_pillow(src, dst, screencap=screencap, max_width=max_width):
+        engine = "pillow-screencap-1080" if screencap else "pillow-pixel-rebuild"
+    else:
+        strip_binary_fallback(src, dst)
+        engine = "stdlib-chunk-sanitizer"
     markers = inspect_metadata_markers(dst.read_bytes(), dst.suffix)
     if markers:
         raise RuntimeError(f"Post-sanitization verification failed on {dst}: {markers}")
@@ -229,6 +246,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("targets", nargs="+", help="Image file(s) or directory path(s).")
     parser.add_argument("-o", "--output", help="Output path (single-file mode only).")
+    parser.add_argument(
+        "--screencap",
+        action="store_true",
+        help="Apply mobile-screen viewport trim + Lanczos resample (default 1080px width) before rebuilding raw pixel buffer.",
+    )
+    parser.add_argument(
+        "--max-width",
+        type=int,
+        default=1080,
+        help="Target mobile screen width for --screencap (default: 1080).",
+    )
     parser.add_argument(
         "--verify",
         action="store_true",
@@ -258,7 +286,7 @@ def main(argv: list[str] | None = None) -> int:
 
     for img in images:
         dst = Path(args.output) if args.output else img
-        engine = sanitize_file(img, dst)
+        engine = sanitize_file(img, dst, screencap=args.screencap, max_width=args.max_width)
         print(f"SANITIZED {dst} (engine={engine})")
     return 0
 

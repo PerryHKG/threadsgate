@@ -81,36 +81,87 @@ const SAMPLES: { day: number; slot: string; status?: Status; segments: Segment[]
   },
 ];
 
+export const SPLITQUOTE_DEMO_POLICY: BrandPolicy = {
+  brand_id: "splitquote",
+  display_name: "拆價王 SplitQuote HK",
+  timezone: "Asia/Hong_Kong",
+  slots: ["08:30", "09:30", "12:30", "19:30", "21:30"],
+  max_posts_per_day: 3,
+  primary_post_max_links: 0,
+  reply_link_allowed_domains: ["splitquote-hk.pages.dev"],
+  forbidden_link_domains: ["splitquote.pages.dev", "workers.dev"],
+  banned_terms: ["AI 審單", "保證升值"],
+  require_ai_label: false,
+};
+
+const SPLITQUOTE_SAMPLES: { day: number; slot: string; status?: Status; segments: Segment[]; ai?: boolean; topic?: string }[] = [
+  {
+    day: 0,
+    slot: "08:30",
+    topic: "香港裝修",
+    segments: [
+      {
+        text: "消委會神秘顧客實測 62% 裝修報價單無列明細項，簽完「全屋清拆連泥頭 HK$18,000」先知漏咗 3 行字，中途被追收多 HK$24,000！",
+        media: [{ sha256: "d".repeat(64), ext: "jpg", alt_text: "裝修報價單細項拆解與後加單防伏清單" }],
+      },
+      { text: "開工前貼上報價單 3 秒照出隱藏加價位：https://splitquote-hk.pages.dev/?src=demo#xray", media: [] },
+    ],
+  },
+  {
+    day: 1,
+    slot: "19:30",
+    status: "APPROVED",
+    topic: "寵物租樓",
+    segments: [
+      {
+        text: "業主肯喺租約寫明准養狗 ≠ 養得！大廈公契（DMC）法律地位永遠凌駕私人租約，落訂前必加「因公契禁養可無條件退租退按」條款。",
+        media: [{ sha256: "e".repeat(64), ext: "jpg", alt_text: "香港屋苑走廊寵物租務公契案例實錄" }],
+      },
+      { text: "免費單據私隱遮蓋與拆價工具：https://splitquote-hk.pages.dev/?src=demo#redact", media: [] },
+    ],
+  },
+];
+
 export async function demoPosts(): Promise<Post[]> {
   const monday = new Date(`${defaultWeekStart("Asia/Hong_Kong")}T00:00:00Z`);
   const out: Post[] = [];
-  for (const [i, s] of SAMPLES.entries()) {
-    const day = new Date(monday);
-    day.setUTCDate(day.getUTCDate() + s.day);
-    const scheduled = slotToUtcIso(day.toISOString().slice(0, 10), s.slot, "Asia/Hong_Kong");
-    const isAi = s.ai ?? false;
-    const sha = await canonicalPostHash({ brand_id: "streetcomp", segments: s.segments, is_made_with_ai: isAi, topic_tag: s.topic ?? null });
-    const now = new Date().toISOString();
-    const approved = s.status === "APPROVED";
-    out.push({
-      id: `demo_${i}`,
-      brand_id: "streetcomp",
-      batch_id: "demo-week",
-      scheduled_at: scheduled,
-      status: s.status ?? "DRAFT",
-      segments: s.segments,
-      is_made_with_ai: isAi,
-      topic_tag: s.topic ?? null,
-      content_sha256: sha,
-      approved_sha256: approved ? sha : null,
-      approved_by: approved ? "you@example.com" : null,
-      approved_at: approved ? now : null,
-      lint: lintSegments(s.segments, STREETCOMP_DEMO_POLICY, { isMadeWithAi: isAi }),
-      attempt_count: 0,
-      last_error: null,
-      published: [],
-      updated_at: now,
-    });
-  }
+  const buildFor = async (
+    brandId: string,
+    policy: BrandPolicy,
+    prefix: string,
+    list: { day: number; slot: string; status?: Status; segments: Segment[]; ai?: boolean; topic?: string }[],
+  ) => {
+    for (const [i, s] of list.entries()) {
+      const day = new Date(monday);
+      day.setUTCDate(day.getUTCDate() + s.day);
+      const scheduled = slotToUtcIso(day.toISOString().slice(0, 10), s.slot, "Asia/Hong_Kong");
+      const isAi = s.ai ?? false;
+      const sha = await canonicalPostHash({ brand_id: brandId, segments: s.segments, is_made_with_ai: isAi, topic_tag: s.topic ?? null });
+      const now = new Date().toISOString();
+      const approved = s.status === "APPROVED";
+      out.push({
+        id: `${prefix}_${i}`,
+        brand_id: brandId,
+        batch_id: "demo-week",
+        scheduled_at: scheduled,
+        status: s.status ?? "DRAFT",
+        segments: s.segments,
+        is_made_with_ai: isAi,
+        topic_tag: s.topic ?? null,
+        content_sha256: sha,
+        approved_sha256: approved ? sha : null,
+        approved_by: approved ? "you@example.com" : null,
+        approved_at: approved ? now : null,
+        lint: lintSegments(s.segments, policy, { isMadeWithAi: isAi }),
+        attempt_count: 0,
+        last_error: null,
+        published: [],
+        updated_at: now,
+      });
+    }
+  };
+  await buildFor("streetcomp", STREETCOMP_DEMO_POLICY, "demo", SAMPLES);
+  await buildFor("splitquote", SPLITQUOTE_DEMO_POLICY, "sqdemo", SPLITQUOTE_SAMPLES);
   return out;
 }
+

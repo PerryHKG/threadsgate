@@ -99,3 +99,51 @@ export const CONTENT_TYPES: Record<ImageExt, string> = {
   jpg: "image/jpeg",
   webp: "image/webp",
 };
+
+/**
+ * Losslessly drop APP1..APP15 (0xFFE1..0xFFEF, including EXIF/XMP/ICC/C2PA) and
+ * COM (0xFFFE) segments from a JPEG byte stream while keeping APP0 (JFIF) and
+ * all quantization/Huffman/scan data intact. Used by browser `<canvas>` screen-cap
+ * exports so wide-gamut mobile browsers (e.g. iOS P3 `APP2` ICC profiles) pass
+ * `inspectMetadataMarkers` deterministically.
+ */
+export function stripJpegMetadataSegments(data: Uint8Array): Uint8Array {
+  if (data.byteLength < 4 || data[0] !== 0xff || data[1] !== 0xd8) return data;
+  const chunks: Uint8Array[] = [data.subarray(0, 2)];
+  let idx = 2;
+  while (idx + 1 < data.length) {
+    if (data[idx] !== 0xff) return data;
+    while (idx < data.length && data[idx] === 0xff) idx++;
+    if (idx >= data.length) break;
+    const marker = data[idx]!;
+    idx++;
+    if (marker === 0xd9) {
+      chunks.push(new Uint8Array([0xff, 0xd9]));
+      break;
+    }
+    if (marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
+      chunks.push(new Uint8Array([0xff, marker]));
+      continue;
+    }
+    if (marker === 0xda) {
+      chunks.push(new Uint8Array([0xff, 0xda]), data.subarray(idx));
+      break;
+    }
+    if (idx + 2 > data.length) return data;
+    const segLen = (data[idx]! << 8) | data[idx + 1]!;
+    if (segLen < 2 || idx + segLen > data.length) return data;
+    if (!((marker >= 0xe1 && marker <= 0xef) || marker === 0xfe)) {
+      chunks.push(new Uint8Array([0xff, marker]), data.subarray(idx, idx + segLen));
+    }
+    idx += segLen;
+  }
+  const total = chunks.reduce((acc, c) => acc + c.byteLength, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
+

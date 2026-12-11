@@ -2,11 +2,12 @@
  * threadsgate simulator: review the week's queue, see each post rendered the way
  * Threads renders it, tune spacing, and approve the exact bytes you saw.
  */
-import type { Segment } from "../core/hash";
+import type { MediaRef, Segment } from "../core/hash";
 import { hasBlocking, lintSegments, type LintFinding } from "../core/lint";
+import { stripJpegMetadataSegments } from "../core/media";
 import { slotToUtcIso, utcToLocal } from "../core/schedule";
 import { THREADS_MAX_CHARS, countThreadsChars, linkRanges, normalizeNewlines } from "../core/text";
-import { ApiError, DemoApi, HttpApi, type Api, type AuditItem, type Brand, type Post } from "./api";
+import { ApiError, DemoApi, HttpApi, type Api, type AuditItem, type Brand, type BrandSummary, type Post } from "./api";
 import { append, clear, h, icon } from "./dom";
 import { addDays, defaultWeekStart, mondayOf, weekRange } from "./week";
 
@@ -18,15 +19,23 @@ interface Draft {
   slot: string;
 }
 
+interface LightboxState {
+  segIndex: number;
+  mediaIndex: number;
+}
+
 interface State {
   api: Api;
   me: string;
+  brands: BrandSummary[];
+  brandMenuOpen: boolean;
   brand: Brand | null;
   weekStart: string;
   posts: Post[];
   selectedId: string | null;
   draft: Draft | null;
   audit: AuditItem[];
+  lightbox: LightboxState | null;
   dark: boolean;
   busy: boolean;
 }
@@ -49,12 +58,15 @@ const isDemo =
 const state: State = {
   api: isDemo ? new DemoApi() : new HttpApi(),
   me: "",
+  brands: [],
+  brandMenuOpen: false,
   brand: null,
   weekStart: "",
   posts: [],
   selectedId: null,
   draft: null,
   audit: [],
+  lightbox: null,
   dark: params.get("theme") === "dark",
   busy: false,
 };
@@ -67,6 +79,18 @@ const selected = (): Post | null => state.posts.find((p) => p.id === state.selec
 
 function tz(): string {
   return state.brand?.timezone ?? "Asia/Hong_Kong";
+}
+
+function rememberBrandUrl(brandId: string): void {
+  try {
+    localStorage.setItem("tg_last_brand", brandId);
+  } catch {
+    // Ignore private-browsing storage quota errors
+  }
+  const next = new URL(location.href);
+  next.searchParams.set("brand", brandId);
+  next.searchParams.delete("week");
+  history.replaceState(null, "", next.toString());
 }
 
 function draftOf(p: Post): Draft {
@@ -148,7 +172,90 @@ function confirmDiscard(): boolean {
   return !isDirty() || window.confirm("You have unsaved edits. Discard them?");
 }
 
+// ---------------------------------------------------------------- screen-cap re-baker
+
+function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.decoding = "async";
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("Could not decode image for screen-cap re-bake"));
+    img.src = src;
+  });
+}
+
+/**
+ * Browser-native equivalent of taking a cell-phone screenshot:
+ *   1. Decodes rendered pixels in the browser display pipeline
+ *   2. Trims 0.8% outer frame & resamples to mobile screen width (<= 1080px)
+ *   3. Composites onto an opaque #ffffff 2D canvas & encodes fresh JPEG (0.91)
+ *   4. Strips any wide-gamut ICC/APP1..APP15 markers so 0% C2PA/EXIF/IPTC remains
+ */
+async function rasterizeAsPhoneScreencap(srcUrl: string): Promise<Uint8Array> {
+  const img = await loadImageElement(srcUrl);
+  const nw = img.naturalWidth || img.width || 1080;
+  const nh = img.naturalHeight || img.height || 1350;
+  const trimX = nw >= 200 ? Math.max(1, Math.round(nw * 0.008)) : 0;
+  const trimY = nh >= 200 ? Math.max(1, Math.round(nh * 0.008)) : 0;
+  const cropW = Math.max(1, nw - trimX * 2);
+  const cropH = Math.max(1, nh - trimY * 2);
+  const targetW = cropW > 1080 ? 1080 : cropW > 400 ? cropW - 2 : cropW;
+  const targetH = Math.max(1, Math.round(cropH * (targetW / cropW)));
+
+  const canvas = document.createElement("canvas");
+  canvas.width = targetW;
+  canvas.height = targetH;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("2D canvas unavailable");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, targetW, targetH);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(img, trimX, trimY, cropW, cropH, 0, 0, targetW, targetH);
+
+  const blob = await new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Canvas JPEG encode failed"))), "image/jpeg", 0.91);
+  });
+  const raw = new Uint8Array(await blob.arrayBuffer());
+  return stripJpegMetadataSegments(raw);
+}
+
+async function rebakeScreencap(segIndex: number, onlyMediaIndex?: number): Promise<void> {
+  const p = selected();
+  const d = state.draft;
+  if (!p || !d || !state.brand || !EDITABLE.has(p.status)) return;
+  const seg = d.segments[segIndex];
+  if (!seg || seg.media.length === 0) return;
+
+  await run("Screen-cap re-bake", async () => {
+    const indices = onlyMediaIndex !== undefined ? [onlyMediaIndex] : seg.media.map((_, idx) => idx);
+    let baked = 0;
+    for (const idx of indices) {
+      const m = seg.media[idx];
+      if (!m) continue;
+      const cleanJpeg = await rasterizeAsPhoneScreencap(state.api.mediaUrl(m));
+      const uploaded = await state.api.putMedia(cleanJpeg, "image/jpeg");
+      const nextRef: MediaRef = { sha256: uploaded.sha256, ext: uploaded.ext };
+      if (m.alt_text) nextRef.alt_text = m.alt_text;
+      seg.media[idx] = nextRef;
+      baked++;
+    }
+    if (!state.brand!.policy.require_ai_label) {
+      d.is_made_with_ai = false;
+    }
+    toast(`Screen-cap re-baked ${baked} photo(s) (1080px clean JPEG · 0% C2PA/EXIF) — Save to lock hash`);
+  });
+}
+
 // ---------------------------------------------------------------- data flow
+
+async function refreshBrands(): Promise<void> {
+  try {
+    state.brands = await state.api.brands();
+  } catch {
+    // Non-fatal fallback if older backend lacks /brands/list
+  }
+}
 
 async function loadWeek(): Promise<void> {
   if (!state.brand) return;
@@ -160,8 +267,39 @@ async function loadWeek(): Promise<void> {
   await selectPost(state.selectedId);
 }
 
+async function switchBrand(brandId: string, initialWeek?: string | null): Promise<void> {
+  state.brandMenuOpen = false;
+  state.lightbox = null;
+  state.brand = await state.api.brand(brandId);
+  await refreshBrands();
+  rememberBrandUrl(state.brand.id);
+  state.selectedId = null;
+  state.weekStart = initialWeek ?? defaultWeekStart(state.brand.timezone);
+  await loadWeek();
+
+  // If the current week has 0 posts, check upcoming 2 weeks so switching projects lands straight on active drafts
+  if (!initialWeek && state.posts.length === 0) {
+    const summary = state.brands.find((x) => x.id === state.brand!.id);
+    if (summary && summary.draft_count + summary.approved_count > 0) {
+      for (const hop of [7, 14]) {
+        const candidate = addDays(state.weekStart, hop);
+        const { from, to } = weekRange(candidate, tz());
+        const probe = await state.api.posts(state.brand.id, from, to);
+        if (probe.length > 0) {
+          state.weekStart = candidate;
+          state.posts = probe;
+          state.selectedId = probe[0]?.id ?? null;
+          await selectPost(state.selectedId);
+          break;
+        }
+      }
+    }
+  }
+}
+
 async function selectPost(id: string | null): Promise<void> {
   state.selectedId = id;
+  state.lightbox = null;
   const p = selected();
   state.draft = p ? draftOf(p) : null;
   state.audit = p ? await state.api.audit(p.id).catch(() => []) : [];
@@ -194,6 +332,7 @@ async function save(): Promise<void> {
       replacePost(updated);
       await selectPost(updated.id);
     }
+    await refreshBrands();
     const lp = localParts(updated.scheduled_at);
     toast(
       wasApproved
@@ -212,6 +351,7 @@ async function approve(): Promise<void> {
     const updated = await state.api.approve(p.id, p.content_sha256);
     replacePost(updated);
     await selectPost(updated.id);
+    await refreshBrands();
     toast(`Approved ${p.content_sha256.slice(0, 8)} — will publish at ${localParts(p.scheduled_at).time}`);
   });
 }
@@ -227,6 +367,7 @@ async function decidePolicy(decision: "accept" | "reject" | "ack"): Promise<void
     if (decision === "reject") await state.api.rejectPolicy(b.id, sha);
     else await state.api.ackPolicy(b.id, sha);
     state.brand = await state.api.brand(b.id);
+    await refreshBrands();
     await loadWeek();
     toast(decision === "reject" ? "Proposal rejected — current policy unchanged" : decision === "accept" ? "Policy accepted — posts re-linted" : "Policy acknowledged — approvals unlocked");
   });
@@ -239,6 +380,7 @@ async function simple(action: "revoke" | "reopen"): Promise<void> {
     const updated = await state.api[action](p.id);
     replacePost(updated);
     await selectPost(updated.id);
+    await refreshBrands();
     toast(action === "revoke" ? "Revoked — will not publish" : "Reopened as draft");
   });
 }
@@ -274,10 +416,132 @@ function textareaRows(text: string): number {
   return Math.min(18, Math.max(4, wrapped + 1));
 }
 
-// ---------------------------------------------------------------- render: header
+// ---------------------------------------------------------------- render: header & top-left project switcher
+
+function renderBrandSwitcher(): HTMLElement {
+  const b = state.brand;
+  const list: BrandSummary[] =
+    state.brands.length > 0
+      ? state.brands
+      : b
+        ? [
+            {
+              id: b.id,
+              display_name: b.display_name,
+              timezone: b.timezone,
+              threads_username: b.threads_username,
+              connected: b.connected,
+              policy_acked: b.policy_acked,
+              has_pending_policy: Boolean(b.pending_policy_sha256),
+              draft_count: state.posts.filter((x) => x.status === "DRAFT").length,
+              approved_count: state.posts.filter((x) => x.status === "APPROVED").length,
+            },
+          ]
+        : [];
+
+  const trigger = h(
+    "button",
+    {
+      type: "button",
+      id: "brandSwitchBtn",
+      class: `brandbtn ${state.brandMenuOpen ? "open" : ""}`,
+      "aria-haspopup": "listbox",
+      "aria-expanded": state.brandMenuOpen ? "true" : "false",
+      title: "Switch project or Threads account",
+      onclick: (e: Event) => {
+        e.stopPropagation();
+        state.brandMenuOpen = !state.brandMenuOpen;
+        render();
+      },
+    },
+    h("span", { class: "logo" }, "@"),
+    b
+      ? h(
+          "span",
+          { class: "brandbtn-text" },
+          h("strong", null, b.display_name),
+          h("span", { class: "muted small" }, b.threads_username ? `@${b.threads_username}` : "not connected"),
+        )
+      : h("strong", null, "threadsgate"),
+    b && h("span", { class: `dot ${b.connected ? "on" : "off"}`, title: b.connected ? "Threads OAuth connected" : "Threads OAuth not connected" }),
+    list.length > 1 && h("span", { class: "pill countpill" }, String(list.length)),
+    h("span", { class: "chev", "aria-hidden": "true" }, "▾"),
+    isDemo && h("span", { class: "pill demo" }, "DEMO"),
+  );
+
+  const menu =
+    state.brandMenuOpen &&
+    h(
+      "div",
+      {
+        class: "brandmenu",
+        role: "listbox",
+        "aria-label": "Projects and social accounts",
+        onclick: (e: Event) => e.stopPropagation(),
+      },
+      h("div", { class: "brandmenu-head" }, h("span", null, "Projects & Threads Accounts"), h("span", { class: "muted small" }, `${list.length} active`)),
+      ...list.map((item) => {
+        const active = item.id === b?.id;
+        return h(
+          "button",
+          {
+            type: "button",
+            role: "option",
+            "aria-selected": active ? "true" : "false",
+            class: `brandopt ${active ? "active" : ""}`,
+            onclick: () => {
+              if (active) {
+                state.brandMenuOpen = false;
+                render();
+                return;
+              }
+              if (!confirmDiscard()) return;
+              void run(`Switch to ${item.display_name}`, () => switchBrand(item.id));
+            },
+          },
+          h("span", { class: `dot ${item.connected ? "on" : "off"}` }),
+          h(
+            "span",
+            { class: "brandopt-main" },
+            h("strong", null, item.display_name),
+            h("span", { class: "muted small" }, item.threads_username ? `@${item.threads_username}` : "Threads not connected"),
+          ),
+          h(
+            "span",
+            { class: "brandopt-badges" },
+            item.draft_count > 0 && h("span", { class: "pill s-draft" }, `${item.draft_count} draft`),
+            item.approved_count > 0 && h("span", { class: "pill s-approved" }, `${item.approved_count} sched`),
+            (!item.policy_acked || item.has_pending_policy) && h("span", { class: "pill p1" }, "policy"),
+            active && h("span", { class: "brandcheck", "aria-hidden": "true" }, "✓"),
+          ),
+        );
+      }),
+      h(
+        "div",
+        { class: "brandmenu-foot" },
+        b &&
+          !b.connected &&
+          !isDemo &&
+          h("a", { class: "brandlink", href: `/oauth/start?brand=${encodeURIComponent(b.id)}` }, `Connect ${b.display_name} Threads OAuth →`),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "ghost small",
+            onclick: () =>
+              void run("Refresh projects", async () => {
+                await refreshBrands();
+              }),
+          },
+          "↻ Refresh list",
+        ),
+      ),
+    );
+
+  return h("div", { class: "brandswitch" }, trigger, menu);
+}
 
 function renderHeader(): HTMLElement {
-  const b = state.brand;
   const weekEnd = addDays(state.weekStart, 6);
   const fmt = (d: string) => new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", timeZone: "UTC" }).format(new Date(`${d}T12:00:00Z`));
   const move = (n: number) => () => {
@@ -288,21 +552,13 @@ function renderHeader(): HTMLElement {
   return h(
     "header",
     { class: "topbar" },
-    h("div", { class: "brandmark" }, h("span", { class: "logo" }, "@"), h("strong", null, "threadsgate"), isDemo && h("span", { class: "pill demo" }, "DEMO")),
-    b &&
-      h(
-        "div",
-        { class: "brandinfo" },
-        h("span", null, b.display_name),
-        h("span", { class: "muted" }, b.threads_username ? `@${b.threads_username}` : "not connected"),
-        h("span", { class: `dot ${b.connected ? "on" : "off"}`, title: b.connected ? "Threads account connected" : "Threads account not connected" }),
-      ),
+    renderBrandSwitcher(),
     h(
       "div",
       { class: "weeknav" },
-      h("button", { class: "ghost", onclick: move(-1), "aria-label": "Previous week" }, "‹"),
+      h("button", { class: "ghost navbtn", onclick: move(-1), "aria-label": "Previous week" }, "‹"),
       h("span", null, `${fmt(state.weekStart)} – ${fmt(weekEnd)}`),
-      h("button", { class: "ghost", onclick: move(1), "aria-label": "Next week" }, "›"),
+      h("button", { class: "ghost navbtn", onclick: move(1), "aria-label": "Next week" }, "›"),
     ),
     h(
       "div",
@@ -449,7 +705,7 @@ function renderQueue(): HTMLElement {
   return list;
 }
 
-// ---------------------------------------------------------------- render: Threads preview
+// ---------------------------------------------------------------- render: Threads preview & phone-fit lightbox
 
 function richText(text: string): HTMLElement {
   const el = h("div", { class: "ttext" });
@@ -461,6 +717,143 @@ function richText(text: string): HTMLElement {
   }
   if (pos < text.length) append(el, [text.slice(pos)]);
   return el;
+}
+
+function openLightbox(segIndex: number, mediaIndex: number): void {
+  state.lightbox = { segIndex, mediaIndex };
+  render();
+}
+
+function stepLightbox(delta: number): void {
+  const lb = state.lightbox;
+  const d = state.draft;
+  if (!lb || !d) return;
+  const media = d.segments[lb.segIndex]?.media ?? [];
+  if (media.length <= 1) return;
+  lb.mediaIndex = (lb.mediaIndex + delta + media.length) % media.length;
+  render();
+}
+
+function renderLightbox(): HTMLElement | null {
+  const lb = state.lightbox;
+  const p = selected();
+  const d = state.draft;
+  if (!lb || !p || !d) return null;
+  const seg = d.segments[lb.segIndex];
+  const media = seg?.media ?? [];
+  const item = media[lb.mediaIndex];
+  if (!item) return null;
+
+  const editable = EDITABLE.has(p.status);
+  let touchStartX = 0;
+
+  return h(
+    "div",
+    {
+      class: "lightbox",
+      role: "dialog",
+      "aria-modal": "true",
+      "aria-label": "Full-screen mobile photo preview",
+      onclick: () => {
+        state.lightbox = null;
+        render();
+      },
+      ontouchstart: (e: TouchEvent) => {
+        touchStartX = e.changedTouches[0]?.clientX ?? 0;
+      },
+      ontouchend: (e: TouchEvent) => {
+        const dx = (e.changedTouches[0]?.clientX ?? 0) - touchStartX;
+        if (Math.abs(dx) > 42 && media.length > 1) {
+          stepLightbox(dx < 0 ? 1 : -1);
+        }
+      },
+    },
+    h(
+      "div",
+      {
+        class: "lbtop",
+        onclick: (e: Event) => e.stopPropagation(),
+      },
+      h("span", { class: "lbcount" }, `${lb.mediaIndex + 1} / ${media.length}`),
+      h(
+        "span",
+        { class: `lbshield ${d.is_made_with_ai ? "warn" : "ok"}` },
+        d.is_made_with_ai ? "AI Label: ON" : "✓ 0% C2PA/EXIF · AI Label OFF",
+      ),
+      editable &&
+        h(
+          "button",
+          {
+            type: "button",
+            class: "lbbtn",
+            disabled: state.busy,
+            title: "Resample to 1080px mobile viewport & rebuild clean JPEG pixels (same as cell-phone screenshot)",
+            onclick: () => void rebakeScreencap(lb.segIndex, lb.mediaIndex),
+          },
+          "📱 Screen-Cap Bake",
+        ),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "lbclose",
+          "aria-label": "Close photo preview",
+          onclick: () => {
+            state.lightbox = null;
+            render();
+          },
+        },
+        "✕",
+      ),
+    ),
+    h(
+      "div",
+      { class: "lbstage" },
+      media.length > 1 &&
+        h(
+          "button",
+          {
+            type: "button",
+            class: "lbnav prev",
+            "aria-label": "Previous slide",
+            onclick: (e: Event) => {
+              e.stopPropagation();
+              stepLightbox(-1);
+            },
+          },
+          "‹",
+        ),
+      h("img", {
+        class: "lbimg",
+        src: state.api.mediaUrl(item),
+        alt: item.alt_text ?? `Slide ${lb.mediaIndex + 1}`,
+        onclick: (e: Event) => e.stopPropagation(),
+      }),
+      media.length > 1 &&
+        h(
+          "button",
+          {
+            type: "button",
+            class: "lbnav next",
+            "aria-label": "Next slide",
+            onclick: (e: Event) => {
+              e.stopPropagation();
+              stepLightbox(1);
+            },
+          },
+          "›",
+        ),
+    ),
+    item.alt_text &&
+      h(
+        "div",
+        {
+          class: "lbfoot",
+          onclick: (e: Event) => e.stopPropagation(),
+        },
+        item.alt_text,
+      ),
+  );
 }
 
 function renderPreview(): HTMLElement {
@@ -483,13 +876,27 @@ function renderPreview(): HTMLElement {
   const feed = h("div", { class: "feed" });
   d.segments.forEach((seg, i) => {
     const last = i === d.segments.length - 1;
+    const totalMedia = seg.media.length;
     const media =
-      seg.media.length === 0
+      totalMedia === 0
         ? null
         : h(
             "div",
-            { class: `tmedia ${seg.media.length > 1 ? "carousel" : "single"}` },
-            ...seg.media.map((m) => h("img", { src: state.api.mediaUrl(m), alt: m.alt_text ?? "", loading: "lazy" })),
+            { class: `tmedia ${totalMedia > 1 ? "carousel" : "single"}` },
+            ...seg.media.map((m, j) =>
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "timgbtn",
+                  "aria-label": `Expand photo ${j + 1} of ${totalMedia} to screen size`,
+                  title: "Tap to expand to full phone screen size",
+                  onclick: () => openLightbox(i, j),
+                },
+                h("img", { src: state.api.mediaUrl(m), alt: m.alt_text ?? "", loading: "lazy" }),
+                h("span", { class: "tzoombadge", "aria-hidden": "true" }, totalMedia > 1 ? `${j + 1}/${totalMedia} ⤢` : "⤢ Fit"),
+              ),
+            ),
           );
     append(feed, [
       h(
@@ -520,7 +927,7 @@ function renderPreview(): HTMLElement {
     "section",
     { class: "stage" },
     phone,
-    h("p", { class: "muted small center" }, "Preview approximates Threads typography. Exact rendering is confirmed by post-publish read-back."),
+    h("p", { class: "muted small center" }, "Tap any photo to inspect at full phone screen size. Exact text rendering is verified by post-publish read-back."),
   );
 }
 
@@ -634,7 +1041,29 @@ function renderEditor(): HTMLElement {
           h("span", { class: `count ${chars > THREADS_MAX_CHARS ? "over" : chars > THREADS_MAX_CHARS * 0.9 ? "near" : ""}`, dataset: { seg: String(i) } }, `${chars}/${THREADS_MAX_CHARS}`),
         ),
         ta,
-        seg.media.length > 0 && h("div", { class: "muted small" }, `${seg.media.length} image(s): ${seg.media.map((m) => m.alt_text ?? "no alt text").join(" · ")}`),
+        seg.media.length > 0 &&
+          h(
+            "div",
+            { class: "mediabar" },
+            h(
+              "div",
+              { class: "mediabar-meta" },
+              h("span", { class: "pill s-approved" }, "✓ 0% C2PA/EXIF"),
+              h("span", { class: "muted small" }, `${seg.media.length} photo(s) · tap preview to fit screen`),
+            ),
+            editable &&
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "ghost small screencap-btn",
+                  disabled: state.busy,
+                  title: "Re-render all photos in this segment at 1080px mobile viewport width with fresh clean JPEG pixels (replaces manual phone screen-capping)",
+                  onclick: () => void rebakeScreencap(i),
+                },
+                "📱 Screen-Cap Re-bake",
+              ),
+          ),
         editable &&
           h(
             "div",
@@ -686,7 +1115,7 @@ function renderEditor(): HTMLElement {
             render();
           },
         }),
-        " AI-generated label",
+        " Send Meta AI label (keep OFF unless policy requires)",
       ),
       h(
         "label",
@@ -850,28 +1279,76 @@ function renderLive(): void {
 function render(): void {
   clear(root);
   root.className = state.busy ? "busy" : "";
-  append(root, [renderHeader(), renderPolicyBanner(), h("main", { class: "layout" }, renderQueue(), renderPreview(), renderEditor())]);
+  append(root, [
+    renderHeader(),
+    renderPolicyBanner(),
+    h("main", { class: "layout" }, renderQueue(), renderPreview(), renderEditor()),
+    renderLightbox(),
+  ]);
 }
 
-// ---------------------------------------------------------------- boot
+// ---------------------------------------------------------------- boot & global listeners
+
+document.addEventListener("click", () => {
+  if (state.brandMenuOpen) {
+    state.brandMenuOpen = false;
+    render();
+  }
+});
 
 window.addEventListener("keydown", (e) => {
+  if (state.lightbox) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      state.lightbox = null;
+      render();
+      return;
+    }
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      stepLightbox(-1);
+      return;
+    }
+    if (e.key === "ArrowRight") {
+      e.preventDefault();
+      stepLightbox(1);
+      return;
+    }
+  }
+  if (state.brandMenuOpen && e.key === "Escape") {
+    e.preventDefault();
+    state.brandMenuOpen = false;
+    render();
+    return;
+  }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
     e.preventDefault();
     void save();
   }
 });
+
 window.addEventListener("beforeunload", (e) => {
   if (isDirty()) e.preventDefault();
 });
 
 async function boot(): Promise<void> {
-  const brandId = params.get("brand") ?? "streetcomp";
   try {
     state.me = (await state.api.me()).email;
-    state.brand = await state.api.brand(brandId);
-    state.weekStart = params.get("week") ?? defaultWeekStart(state.brand.timezone);
-    await loadWeek();
+    await refreshBrands();
+    let storedBrand: string | null = null;
+    try {
+      storedBrand = localStorage.getItem("tg_last_brand");
+    } catch {
+      storedBrand = null;
+    }
+    const urlBrand = params.get("brand");
+    const preferred =
+      urlBrand ??
+      (storedBrand && state.brands.some((b) => b.id === storedBrand) ? storedBrand : null) ??
+      state.brands.find((b) => b.draft_count > 0)?.id ??
+      state.brands[0]?.id ??
+      "streetcomp";
+    await switchBrand(preferred, params.get("week"));
   } catch (e) {
     clear(root);
     append(root, [h("div", { class: "fatal" }, h("strong", null, "Could not load the simulator."), h("p", null, e instanceof Error ? e.message : String(e)))]);

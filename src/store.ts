@@ -79,8 +79,21 @@ export interface ContentUpdate {
   updated_at: string;
 }
 
+export interface BrandSummary {
+  id: string;
+  display_name: string;
+  timezone: string;
+  threads_username: string | null;
+  connected: boolean;
+  policy_acked: boolean;
+  has_pending_policy: boolean;
+  draft_count: number;
+  approved_count: number;
+}
+
 export interface Store {
   getBrand(id: string): Promise<BrandRow | null>;
+  listBrands(): Promise<BrandSummary[]>;
   /** Create a brand whose active policy is not yet acknowledged by a human. No-op if it exists. */
   createBrand(b: Pick<BrandRow, "id" | "display_name" | "timezone" | "policy_json" | "policy_sha256">, now: string): Promise<boolean>;
   /** Record a proposed policy; the active policy is untouched until a human acknowledges it. */
@@ -128,6 +141,44 @@ export class D1Store implements Store {
 
   async getBrand(id: string): Promise<BrandRow | null> {
     return this.db.prepare("SELECT * FROM brands WHERE id = ?").bind(id).first<BrandRow>();
+  }
+
+  async listBrands(): Promise<BrandSummary[]> {
+    const r = await this.db
+      .prepare(
+        `SELECT b.id, b.display_name, b.timezone, b.threads_username,
+                (b.token_ciphertext IS NOT NULL) AS connected,
+                (b.policy_acked_at IS NOT NULL) AS policy_acked,
+                (b.pending_policy_sha256 IS NOT NULL) AS has_pending_policy,
+                COALESCE(SUM(CASE WHEN p.status = 'DRAFT' THEN 1 ELSE 0 END), 0) AS draft_count,
+                COALESCE(SUM(CASE WHEN p.status = 'APPROVED' THEN 1 ELSE 0 END), 0) AS approved_count
+         FROM brands b
+         LEFT JOIN posts p ON p.brand_id = b.id
+         GROUP BY b.id
+         ORDER BY b.display_name ASC, b.id ASC`,
+      )
+      .all<{
+        id: string;
+        display_name: string;
+        timezone: string;
+        threads_username: string | null;
+        connected: number;
+        policy_acked: number;
+        has_pending_policy: number;
+        draft_count: number;
+        approved_count: number;
+      }>();
+    return r.results.map((row) => ({
+      id: row.id,
+      display_name: row.display_name,
+      timezone: row.timezone,
+      threads_username: row.threads_username,
+      connected: Boolean(row.connected),
+      policy_acked: Boolean(row.policy_acked),
+      has_pending_policy: Boolean(row.has_pending_policy),
+      draft_count: Number(row.draft_count),
+      approved_count: Number(row.approved_count),
+    }));
   }
 
   async createBrand(

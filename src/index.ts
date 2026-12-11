@@ -156,6 +156,10 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
   // ---------- Checker (human) ----------
   const human = principal as Extract<Principal, { kind: "human" }>;
   if (method === "GET" && pathname === "/api/human/me") return json({ email: human.email });
+  if (method === "GET" && pathname === "/api/human/brands/list") return json(await store.listBrands());
+  if (method === "PUT" && pathname === "/api/human/media") {
+    return json(await putMedia(env.MEDIA, new Uint8Array(await req.arrayBuffer())), 201);
+  }
   if (method === "GET" && pathname === "/api/human/brands") {
     const b = await store.getBrand(requireBrand(url));
     if (!b) return json({ error: "BRAND_NOT_FOUND" }, 404);

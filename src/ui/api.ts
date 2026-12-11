@@ -3,12 +3,15 @@
  * `DemoApi` runs entirely in the browser using the SAME core lint/hash modules
  * as the server, so the demo behaves like production (stale-hash refusals included).
  */
-import { canonicalPostHash, type MediaRef, type Segment } from "../core/hash";
+import { canonicalPostHash, sha256Hex, type MediaRef, type Segment } from "../core/hash";
 import { hasBlocking, lintSegments, type LintFinding } from "../core/lint";
+import { inspectMetadataMarkers, sniffImageExt, type ImageExt } from "../core/media";
 import { policyHash, type BrandPolicy } from "../core/policy";
 import { slotToUtcIso, utcToLocal } from "../core/schedule";
-import { STREETCOMP_DEMO_POLICY, demoPosts } from "./demo-data";
+import type { BrandSummary } from "../store";
+import { SPLITQUOTE_DEMO_POLICY, STREETCOMP_DEMO_POLICY, demoPosts } from "./demo-data";
 
+export type { BrandSummary };
 export type Status = "DRAFT" | "APPROVED" | "PUBLISHING" | "PUBLISHED" | "FAILED" | "RECONCILE_MISMATCH" | "REVOKED";
 
 export interface Post {
@@ -66,6 +69,13 @@ export interface Patch {
   scheduled_at?: string;
 }
 
+export interface UploadedMedia {
+  sha256: string;
+  ext: ImageExt;
+  bytes: number;
+  created: boolean;
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -79,6 +89,7 @@ export class ApiError extends Error {
 export interface Api {
   readonly demo: boolean;
   me(): Promise<{ email: string }>;
+  brands(): Promise<BrandSummary[]>;
   brand(id: string): Promise<Brand>;
   posts(brandId: string, from: string, to: string): Promise<Post[]>;
   patch(id: string, p: Patch): Promise<Post>;
@@ -88,6 +99,7 @@ export interface Api {
   audit(id: string): Promise<AuditItem[]>;
   ackPolicy(brandId: string, policySha: string): Promise<void>;
   rejectPolicy(brandId: string, policySha: string): Promise<void>;
+  putMedia(data: Uint8Array, contentType: string): Promise<UploadedMedia>;
   mediaUrl(m: MediaRef): string;
 }
 
@@ -105,6 +117,9 @@ export class HttpApi implements Api {
   }
   me() {
     return this.call<{ email: string }>("/api/human/me");
+  }
+  brands() {
+    return this.call<BrandSummary[]>("/api/human/brands/list");
   }
   brand(id: string) {
     return this.call<Brand>(`/api/human/brands?brand=${encodeURIComponent(id)}`);
@@ -134,28 +149,68 @@ export class HttpApi implements Api {
   async rejectPolicy(brandId: string, policySha: string) {
     await this.call(`/api/human/brands/${encodeURIComponent(brandId)}/policy/reject`, { method: "POST", body: JSON.stringify({ policy_sha256: policySha }) });
   }
+  putMedia(data: Uint8Array, contentType: string) {
+    const ab = new Uint8Array(data).buffer;
+    return this.call<UploadedMedia>("/api/human/media", {
+      method: "PUT",
+      headers: { "content-type": contentType },
+      body: ab,
+    });
+  }
   mediaUrl(m: MediaRef) {
     return `/media/${m.sha256}.${m.ext}`;
   }
+}
+
+interface DemoBrandEntry {
+  id: string;
+  display_name: string;
+  threads_username: string;
+  connected: boolean;
+  policy: BrandPolicy;
+  policySha: string;
+  pending: BrandPolicy | null;
+  pendingSha: string | null;
 }
 
 export class DemoApi implements Api {
   readonly demo = true;
   private store = new Map<string, Post>();
   private log = new Map<string, AuditItem[]>();
+  private brandMap = new Map<string, DemoBrandEntry>();
+  private mediaBlobs = new Map<string, string>();
   private ready: Promise<void>;
   private readonly email = "you@example.com";
-  private policy: BrandPolicy = STREETCOMP_DEMO_POLICY;
-  private policySha = "";
-  private pending: BrandPolicy | null = null;
-  private pendingSha: string | null = null;
 
   constructor() {
     this.ready = (async () => {
-      this.policySha = await policyHash(this.policy);
+      const scSha = await policyHash(STREETCOMP_DEMO_POLICY);
       // The maker agent "helpfully" tries to loosen two controls; it stays pending until you decide.
-      this.pending = { ...STREETCOMP_DEMO_POLICY, primary_post_max_links: 1, banned_terms: ["保證回報"] };
-      this.pendingSha = await policyHash(this.pending);
+      const scPending: BrandPolicy = { ...STREETCOMP_DEMO_POLICY, primary_post_max_links: 1, banned_terms: ["保證回報"] };
+      const scPendingSha = await policyHash(scPending);
+      this.brandMap.set("streetcomp", {
+        id: "streetcomp",
+        display_name: "Streetcomp",
+        threads_username: "streetcomp.hk",
+        connected: true,
+        policy: STREETCOMP_DEMO_POLICY,
+        policySha: scSha,
+        pending: scPending,
+        pendingSha: scPendingSha,
+      });
+
+      const sqSha = await policyHash(SPLITQUOTE_DEMO_POLICY);
+      this.brandMap.set("splitquote", {
+        id: "splitquote",
+        display_name: "拆價王 SplitQuote HK",
+        threads_username: "splitquote.hk",
+        connected: true,
+        policy: SPLITQUOTE_DEMO_POLICY,
+        policySha: sqSha,
+        pending: null,
+        pendingSha: null,
+      });
+
       for (const p of await demoPosts()) {
         this.store.set(p.id, p);
         this.log.set(p.id, [{ actor: "agent", action: "post.created", content_sha256: p.content_sha256, at: p.updated_at }]);
@@ -168,6 +223,11 @@ export class DemoApi implements Api {
     if (!p) throw new ApiError(404, "POST_NOT_FOUND", "post not found");
     return p;
   }
+  private async getBrandEntry(id: string): Promise<DemoBrandEntry> {
+    await this.ready;
+    const b = this.brandMap.get(id) ?? this.brandMap.get("streetcomp")!;
+    return b;
+  }
   private audit_(p: Post, action: string, detail?: Record<string, unknown>) {
     this.log.get(p.id)?.push({ actor: this.email, action, content_sha256: p.content_sha256, at: new Date().toISOString(), detail });
   }
@@ -177,58 +237,78 @@ export class DemoApi implements Api {
   async me() {
     return { email: this.email };
   }
-  async brand(): Promise<Brand> {
+  async brands(): Promise<BrandSummary[]> {
     await this.ready;
+    return [...this.brandMap.values()].map((b) => {
+      const posts = [...this.store.values()].filter((p) => p.brand_id === b.id);
+      return {
+        id: b.id,
+        display_name: b.display_name,
+        timezone: b.policy.timezone,
+        threads_username: b.threads_username,
+        connected: b.connected,
+        policy_acked: true,
+        has_pending_policy: b.pending !== null,
+        draft_count: posts.filter((p) => p.status === "DRAFT").length,
+        approved_count: posts.filter((p) => p.status === "APPROVED").length,
+      };
+    });
+  }
+  async brand(id: string): Promise<Brand> {
+    const b = await this.getBrandEntry(id);
     return {
-      id: "streetcomp",
-      display_name: "Streetcomp",
-      timezone: this.policy.timezone,
-      policy: this.policy,
-      policy_sha256: this.policySha,
+      id: b.id,
+      display_name: b.display_name,
+      timezone: b.policy.timezone,
+      policy: b.policy,
+      policy_sha256: b.policySha,
       policy_acked: true,
       policy_acked_by: this.email,
       policy_acked_at: null,
-      pending_policy: this.pending,
-      pending_policy_sha256: this.pendingSha,
-      pending_since: this.pending ? new Date().toISOString() : null,
-      threads_username: "streetcomp",
-      connected: false,
+      pending_policy: b.pending,
+      pending_policy_sha256: b.pendingSha,
+      pending_since: b.pending ? new Date().toISOString() : null,
+      threads_username: b.threads_username,
+      connected: b.connected,
     };
   }
-  async ackPolicy(_b: string, sha: string) {
-    await this.ready;
-    if (!this.pending || sha !== this.pendingSha) throw new ApiError(409, "STALE_VIEW", "the proposed policy changed since you loaded it");
-    this.policy = this.pending;
-    this.policySha = sha;
-    this.pending = this.pendingSha = null;
+  async ackPolicy(brandId: string, sha: string) {
+    const b = await this.getBrandEntry(brandId);
+    if (!b.pending || sha !== b.pendingSha) throw new ApiError(409, "STALE_VIEW", "the proposed policy changed since you loaded it");
+    b.policy = b.pending;
+    b.policySha = sha;
+    b.pending = b.pendingSha = null;
     for (const p of this.store.values()) {
-      if (p.status === "DRAFT" || p.status === "APPROVED") p.lint = lintSegments(p.segments, this.policy, { isMadeWithAi: p.is_made_with_ai });
+      if (p.brand_id === b.id && (p.status === "DRAFT" || p.status === "APPROVED")) {
+        p.lint = lintSegments(p.segments, b.policy, { isMadeWithAi: p.is_made_with_ai });
+      }
     }
   }
-  async rejectPolicy(_b: string, sha: string) {
-    await this.ready;
-    if (!this.pending || sha !== this.pendingSha) throw new ApiError(409, "STALE_VIEW", "no matching pending policy");
-    this.pending = this.pendingSha = null;
+  async rejectPolicy(brandId: string, sha: string) {
+    const b = await this.getBrandEntry(brandId);
+    if (!b.pending || sha !== b.pendingSha) throw new ApiError(409, "STALE_VIEW", "no matching pending policy");
+    b.pending = b.pendingSha = null;
   }
-  async posts(_b: string, from: string, to: string) {
+  async posts(brandId: string, from: string, to: string) {
     await this.ready;
     return [...this.store.values()]
-      .filter((p) => p.scheduled_at >= from && p.scheduled_at < to)
+      .filter((p) => p.brand_id === brandId && p.scheduled_at >= from && p.scheduled_at < to)
       .sort((a, b) => a.scheduled_at.localeCompare(b.scheduled_at))
       .map((p) => this.clone(p));
   }
   async patch(id: string, patch: Patch) {
     const p = await this.get(id);
+    const b = await this.getBrandEntry(p.brand_id);
     if (!["DRAFT", "APPROVED", "REVOKED", "FAILED"].includes(p.status)) throw new ApiError(409, "NOT_EDITABLE", `post is ${p.status}`);
     const wasApproved = p.status === "APPROVED";
     const scheduleFrom = p.scheduled_at;
     if (patch.local_date !== undefined || patch.slot !== undefined) {
-      const cur = utcToLocal(p.scheduled_at, this.policy.timezone);
+      const cur = utcToLocal(p.scheduled_at, b.policy.timezone);
       const nextDate = patch.local_date ?? cur.date;
       const nextSlot = patch.slot ?? cur.time;
       let iso: string;
       try {
-        iso = slotToUtcIso(nextDate, nextSlot, this.policy.timezone);
+        iso = slotToUtcIso(nextDate, nextSlot, b.policy.timezone);
       } catch {
         throw new ApiError(400, "BAD_SCHEDULE", "invalid calendar date or slot");
       }
@@ -243,7 +323,7 @@ export class DemoApi implements Api {
     if (patch.topic_tag !== undefined) p.topic_tag = patch.topic_tag;
     const from = p.content_sha256;
     p.content_sha256 = await canonicalPostHash({ brand_id: p.brand_id, segments: p.segments, is_made_with_ai: p.is_made_with_ai, topic_tag: p.topic_tag });
-    p.lint = lintSegments(p.segments, this.policy, { isMadeWithAi: p.is_made_with_ai });
+    p.lint = lintSegments(p.segments, b.policy, { isMadeWithAi: p.is_made_with_ai });
     p.status = "DRAFT";
     p.approved_sha256 = p.approved_by = p.approved_at = null;
     p.updated_at = new Date().toISOString();
@@ -286,10 +366,23 @@ export class DemoApi implements Api {
     await this.ready;
     return [...(this.log.get(id) ?? [])];
   }
+  async putMedia(data: Uint8Array, contentType: string): Promise<UploadedMedia> {
+    const ext = sniffImageExt(data);
+    if (!ext) throw new ApiError(415, "UNSUPPORTED_MEDIA", "only PNG, JPEG and WebP are accepted");
+    const markers = inspectMetadataMarkers(data, ext);
+    if (markers.length > 0) throw new ApiError(422, "MEDIA_METADATA", `metadata markers remaining: ${markers.join(", ")}`);
+    const sha256 = await sha256Hex(data);
+    let binary = "";
+    for (let i = 0; i < data.byteLength; i++) binary += String.fromCharCode(data[i]!);
+    this.mediaBlobs.set(`${sha256}.${ext}`, `data:${contentType};base64,${btoa(binary)}`);
+    return { sha256, ext, bytes: data.byteLength, created: true };
+  }
   mediaUrl(m: MediaRef) {
+    const cached = this.mediaBlobs.get(`${m.sha256}.${m.ext}`);
+    if (cached) return cached;
     // Demo placeholder image (inline SVG data URL), labelled with the alt text.
     const label = (m.alt_text ?? m.sha256.slice(0, 8)).replace(/[<>&"']/g, "");
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="600" height="750"><rect width="100%" height="100%" fill="#e9e5dc"/><text x="50%" y="50%" font-family="system-ui" font-size="36" text-anchor="middle" fill="#6b6457">${label}</text></svg>`;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="720" height="900"><rect width="100%" height="100%" fill="#ebe6dc"/><rect x="36" y="48" width="648" height="804" rx="24" fill="#f7f3eb" stroke="#d5cec0" stroke-width="2"/><text x="50%" y="48%" font-family="system-ui" font-size="30" font-weight="700" text-anchor="middle" fill="#2e2824">${label.slice(0, 22)}</text><text x="50%" y="55%" font-family="system-ui" font-size="20" text-anchor="middle" fill="#77746d">4:5 Mobile Preview · Tap to fit screen</text></svg>`;
     return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
   }
 }

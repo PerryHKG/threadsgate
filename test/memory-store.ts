@@ -1,5 +1,5 @@
 /** In-memory Store with the same conditional-update semantics as D1Store. */
-import type { AuditEntry, BrandRow, ContentUpdate, PostRow, PostStatus, Store } from "../src/store";
+import type { AuditEntry, BrandRow, BrandSummary, ContentUpdate, PostRow, PostStatus, Store } from "../src/store";
 
 export class MemoryStore implements Store {
   brands = new Map<string, BrandRow>();
@@ -9,6 +9,24 @@ export class MemoryStore implements Store {
   async getBrand(id: string) {
     const b = this.brands.get(id);
     return b ? { ...b } : null;
+  }
+  async listBrands(): Promise<BrandSummary[]> {
+    return [...this.brands.values()]
+      .sort((a, b) => a.display_name.localeCompare(b.display_name) || a.id.localeCompare(b.id))
+      .map((b) => {
+        const bPosts = [...this.posts.values()].filter((p) => p.brand_id === b.id);
+        return {
+          id: b.id,
+          display_name: b.display_name,
+          timezone: b.timezone,
+          threads_username: b.threads_username,
+          connected: Boolean(b.token_ciphertext),
+          policy_acked: b.policy_acked_at !== null,
+          has_pending_policy: b.pending_policy_sha256 !== null,
+          draft_count: bPosts.filter((p) => p.status === "DRAFT").length,
+          approved_count: bPosts.filter((p) => p.status === "APPROVED").length,
+        };
+      });
   }
   async createBrand(b: Pick<BrandRow, "id" | "display_name" | "timezone" | "policy_json" | "policy_sha256">, now: string) {
     if (this.brands.has(b.id)) return false;

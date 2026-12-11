@@ -356,4 +356,43 @@ describe("policy changes need human acknowledgement (maker cannot edit the check
     expect(rejected).toMatchObject({ active_sha256: proposed.pending_sha256, pending_sha256: null });
     expect(store.auditLog.map((a) => a.action)).toEqual(expect.arrayContaining(["brand.policy_promoted", "brand.policy_rejected"]));
   });
+
+  it("lists all registered brands with live draft/approved counts and OAuth status for the top-left switcher", async () => {
+    const sc = await seed(store);
+    await connect(store);
+    await approvePost(postDeps(store), HUMAN, sc.post_id, { content_sha256: sc.content_sha256 });
+
+    const splitquotePolicy = {
+      ...STREETCOMP_POLICY,
+      brand_id: "splitquote",
+      display_name: "SplitQuote HK",
+      reply_link_allowed_domains: ["splitquote-hk.pages.dev"],
+    };
+    await ingestBatch(postDeps(store), AGENT, {
+      batch_id: "2026-W50-sq",
+      policy: splitquotePolicy,
+      posts: [
+        { client_ref: "sq-1", local_date: "2026-12-08", slot: "08:30", segments: [{ text: ONE_F }] },
+        { client_ref: "sq-2", local_date: "2026-12-08", slot: "19:30", segments: [{ text: ONE_F }] },
+      ],
+    });
+
+    const summaries = await store.listBrands();
+    expect(summaries).toHaveLength(2);
+    expect(summaries.find((b) => b.id === "streetcomp")).toMatchObject({
+      id: "streetcomp",
+      threads_username: "streetcomp",
+      connected: true,
+      policy_acked: true,
+      draft_count: 0,
+      approved_count: 1,
+    });
+    expect(summaries.find((b) => b.id === "splitquote")).toMatchObject({
+      id: "splitquote",
+      connected: false,
+      policy_acked: false,
+      draft_count: 2,
+      approved_count: 0,
+    });
+  });
 });

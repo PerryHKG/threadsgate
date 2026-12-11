@@ -148,9 +148,30 @@ describe("media", () => {
     expect(inspectMetadataMarkers(png(["IHDR", "IDAT", "IEND"]), "png")).toEqual([]);
     expect(inspectMetadataMarkers(png(["IHDR", "eXIf", "IEND"]), "png").length).toBeGreaterThan(0);
   });
-  it("detects JPEG APP1 (EXIF/XMP)", () => {
-    const jpg = new Uint8Array([0xff, 0xd8, 0xff, 0xe1, 0x00, 0x04, 0x45, 0x78, 0xff, 0xda, 0x00, 0x02, 0xff, 0xd9]);
-    expect(inspectMetadataMarkers(jpg, "jpg").length).toBeGreaterThan(0);
+  it("detects JPEG APP1 (EXIF/XMP) and strips APP1..APP15/COM cleanly for screen-cap canvas exports", async () => {
+    const { stripJpegMetadataSegments } = await import("../src/core/media");
+    const jpg = new Uint8Array([
+      0xff, 0xd8, // SOI
+      0xff, 0xe0, 0x00, 0x05, 0x4a, 0x46, 0x00, // APP0 JFIF (retained)
+      0xff, 0xe1, 0x00, 0x04, 0x45, 0x78, // APP1 EXIF (dropped)
+      0xff, 0xe2, 0x00, 0x04, 0x49, 0x43, // APP2 ICC P3 profile (dropped)
+      0xff, 0xeb, 0x00, 0x04, 0x63, 0x32, // APP11 C2PA JUMBF (dropped)
+      0xff, 0xfe, 0x00, 0x04, 0x68, 0x69, // COM comment (dropped)
+      0xff, 0xda, 0x00, 0x02, 0x99, 0x88, 0xff, 0xd9, // SOS + pixel bytes + EOI (retained)
+    ]);
+    expect(inspectMetadataMarkers(jpg, "jpg")).toEqual([
+      "JPEG_MARKER_0xFFE1",
+      "JPEG_MARKER_0xFFE2",
+      "JPEG_MARKER_0xFFEB",
+      "JPEG_MARKER_0xFFFE",
+    ]);
+    const clean = stripJpegMetadataSegments(jpg);
+    expect(inspectMetadataMarkers(clean, "jpg")).toEqual([]);
+    expect([...clean]).toEqual([
+      0xff, 0xd8,
+      0xff, 0xe0, 0x00, 0x05, 0x4a, 0x46, 0x00,
+      0xff, 0xda, 0x00, 0x02, 0x99, 0x88, 0xff, 0xd9,
+    ]);
   });
 });
 

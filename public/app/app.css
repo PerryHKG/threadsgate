@@ -76,7 +76,7 @@ code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
 .layout { display: grid; grid-template-columns: 280px minmax(400px, 1fr) minmax(380px, 520px); gap: 18px; padding: 18px; align-items: start; }
 @media (max-width: 1180px) { .layout { grid-template-columns: 240px 1fr; } .panel { grid-column: 1 / -1; } }
 @media (max-width: 760px) {
-  .layout { grid-template-columns: 1fr; padding: 12px; }
+  .layout { grid-template-columns: minmax(0, 1fr); padding: 12px; }
   .topbar { flex-wrap: wrap; gap: 8px; padding: 8px 12px; }
   .queue, .stage { position: static; max-height: none; }
   .weeknav { margin-left: 0; }

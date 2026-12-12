@@ -1,234 +1,239 @@
 # threadsgate
 
-**Governed publishing for Threads.** An AI agent drafts, a human approves exactly what they saw, and a scheduler publishes those exact bytes. It then reads each post back to confirm Threads shows what was approved.
+**Governed publishing for Meta Threads.** An AI agent drafts, a human approves the exact rendered bytes on mobile or desktop, and an edge scheduler publishes those exact bytes—then reads every segment back from Threads to verify byte-for-byte integrity.
 
-threadsgate runs on Cloudflare Workers, D1, R2 and Cloudflare Access, and uses only the official Threads API. It is brand-agnostic: each brand plugs in its own policy and its own Threads account.
+[![CI](https://github.com/PerryHKG/threadsgate/actions/workflows/ci.yml/badge.svg)](https://github.com/PerryHKG/threadsgate/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/badge/release-v1.0.0-181614)](https://github.com/PerryHKG/threadsgate/releases/tag/v1.0.0)
+[![License: MIT](https://img.shields.io/badge/license-MIT-2563eb)](LICENSE)
+[![Runtime: Cloudflare Workers](https://img.shields.io/badge/runtime-Cloudflare_Workers_+_D1_+_R2-f38020)](wrangler.jsonc)
+[![API: Official Threads Graph API](https://img.shields.io/badge/API-graph.threads.com-16a34a)](https://developers.facebook.com/docs/threads)
 
-> Status: **Phase 1b**. The engine, API and WYSIWYG simulator are built. The Antigravity `/threadsgate` skill (Phase 1c) is next.
+**[Try the Live Interactive Simulator Demo →](https://threadsgate.perryhkg.workers.dev/demo/)** *(zero login · runs the real SHA-256 hash & lint engine in your browser across English and Traditional Chinese sample brands)*
 
-## The simulator
-
-`/app/` is the reviewer's workspace. It is served only to approvers: the Worker checks the Access identity again even behind Cloudflare Access.
-
-- **Week queue:** posts are grouped by local day, with status and P0/P1 counts on each.
-- **Phone preview:** posts render the way Threads lays them out (`pre-wrap`, 15/21px type, 1F → 2F reply chain, carousels, links, topic tag, AI label), in light and dark themes.
-- **Live checks while you type:** the character counter and lint run in the browser using the **same modules as the server** (`src/core`), so the preview and the publisher always agree.
-- **Spacing tools you trigger yourself:** *Tidy spacing* strips `**`, trailing spaces and extra blank lines. *Break long paragraphs* splits paragraphs over 220 characters at `。！？`. Nothing changes without a click.
-- **Approve exactly this:** the button sends the content hash on your screen. Unsaved edits disable it, and so do P0 findings.
-- An audit trail is shown for every post.
-
-Try it offline: `npm run build:demo` writes `dist/simulator-demo.html`, a single file with an in-browser backend and a sample week.
+![threadsgate WYSIWYG simulator showing multi-brand switcher, pending maker policy diff gate, 390px Threads preview, and SHA-256 hash-locked approval](docs/images/simulator-hero.png)
 
 ---
 
 ## Why
 
-AI agents are good at drafting social posts and bad at the last mile:
+AI coding and writing agents can draft a week of Threads posts in thirty seconds, yet operators running real accounts hit two bad choices at the last mile:
 
-- They paste walls of text with Markdown artifacts (`**bold**`, `\$`) that Threads renders literally.
-- Spacing that looked right in a chat window collapses or changes once posted.
-- "Auto-post" tools give the agent the publish button, which is a separation-of-duties failure.
+1. **Manual phone copy-paste drudgery:** copying drafts into a phone every morning, fixing Markdown leaks (`**bold**`, `\$`) that Threads prints literally, re-spacing paragraphs that collapse on mobile, and manually screen-capping images to strip generator metadata.
+2. **Unchecked "auto-post" agents:** handing an MCP server or cron script direct publish credentials—a separation-of-duties failure where one hallucinated claim, broken placeholder (`[TODO]`), or unapproved link goes live under your brand.
 
-threadsgate treats a social post like a payment instruction. A **maker** prepares it, a **checker** releases it, and the system guarantees that what gets released is what was checked.
+**threadsgate treats every AI-drafted post like a bank payment instruction.** A **Maker** (your AI agent) prepares drafts and media; a **Checker** (a human verified via Cloudflare Access) inspects a faithful `390px` Threads preview and signs off on a `SHA-256` content hash; the **Publisher** re-verifies that hash before calling `graph.threads.com`, and reconciles the live post text afterward.
 
-## How it works
+| Capability | Raw MCP / Auto-Post Scripts | VPS Social Schedulers | **threadsgate** |
+| :--- | :--- | :--- | :--- |
+| **Separation of duties** | Agent holds publish token | Shared admin session | **Physical Maker (`AGENT_API_KEY`) vs. Checker (Cloudflare Access JWT) split** |
+| **Approval binding** | None or boolean flag | Boolean database flag | **Hash-locked (`content_sha256`); editing 1 byte voids approval** |
+| **Rulebook protection** | Prompt-only | Admin settings | **Agent policy proposals stay `pending` until human accepts field-by-field diff** |
+| **Post-publish verification** | Fire-and-forget | HTTP `200` check only | **Byte-for-byte read-back reconciliation (`PUBLISHED` vs. `RECONCILE_MISMATCH`)** |
+| **Media metadata gate** | Uploads raw files | Uploads raw files | **Rejects EXIF/XMP/IPTC/ICC/C2PA (`422`); built-in 1-tap Screen-Cap Re-baker** |
+| **Infrastructure** | Local CLI / cron | VPS + Docker + Postgres/Redis | **Zero-VPS Cloudflare Workers + D1 + R2 (runs inside free/low-cost edge tier)** |
+
+---
+
+## Key Features (`v1.0.0`)
+
+- **Multi-Brand Top-Left Switcher:** manage 1–N Threads accounts from one deployment (`GET /api/human/brands/list`). Switch brands in one tap with live OAuth status, draft/scheduled badges, and isolated per-brand policy cartridges—all connected through a single Meta App.
+- **Faithful `390px` Threads Simulator + Full-Screen Lightbox:** renders `pre-wrap` whitespace, `15/21px` typography, `1F → 2F` reply chains, topic tags, and `4:5` carousels in light or dark mode. Tap any photo or carousel slide to inspect it in a mobile full-screen lightbox (`object-fit: contain`) with touch swipe and keyboard navigation.
+- **Shared Client/Server Deterministic Linter:** character budgets (ASCII/CJK as 1 per code point; emoji as UTF-8 byte length per Meta's spec) and P0/P1 policy checks run identically in the browser and the Worker (`src/core`).
+- **Cross-Timezone Schedule Picker:** reschedule any post from the review panel in the brand's local IANA timezone alongside live **London (`LDN`)** and **New York (`NYC`)** reference clocks. Any schedule or text edit automatically voids prior approval and logs an audit entry.
+- **Zero-Metadata Media Gate & 1-Tap Screen-Cap Re-baker:** uploads carrying EXIF, XMP, IPTC, Display-P3 `APP2` ICC profiles, or C2PA (`APP11` / JUMBF) provenance chunks are rejected at ingest. Reviewers can re-bake any slide in-browser (`📱 Screen-Cap Bake` / `stripJpegMetadataSegments()`) or batch-sanitize upstream via `python3 scripts/strip_exif.py --screencap`.
+- **Drop-In Agent Skill:** includes [`skills/threadsgate/SKILL.md`](skills/threadsgate/SKILL.md) so Google Antigravity, Claude Code, Cursor, or Codex can sanitize media and push weekly draft batches without ever holding approval or OAuth credentials.
+
+---
+
+## Architecture & Governance Controls
 
 ```mermaid
 flowchart LR
-  A["Agent (maker)"] -- "Bearer key: POST /api/agent/batches" --> W["threadsgate Worker"]
-  H["Human (checker)"] -- "Cloudflare Access: review / edit / approve" --> W
-  W --> D[("D1: posts, brands, audit_log")]
+  A["AI Agent (Maker)"] -- "Bearer key: PUT /media + POST /batches" --> W["threadsgate Worker"]
+  H["Human (Checker)"] -- "Cloudflare Access JWT: review / reschedule / approve" --> W
+  W --> D[("D1: brands, posts, audit_log")]
   W --> R[("R2: content-addressed media")]
   C["Cron every 5 min"] --> W
-  W -- "official Graph API" --> T["Threads"]
-  T -- "fetches images" --> M["/media/sha256.ext (public)"]
+  W -- "official Graph API" --> T["graph.threads.com"]
+  T -- "fetches clean images" --> M["/media/sha256.ext"]
   M --> R
 ```
 
-### Lifecycle
+### Post Lifecycle
 
 ```mermaid
 stateDiagram-v2
   [*] --> DRAFT: agent submits batch
-  DRAFT --> DRAFT: edit (agent or human)
-  DRAFT --> APPROVED: human approves with content_sha256
-  APPROVED --> DRAFT: any edit voids approval
+  DRAFT --> DRAFT: edit or reschedule (agent or human)
+  DRAFT --> APPROVED: human signs exact content_sha256
+  APPROVED --> DRAFT: any edit or schedule change voids approval
   APPROVED --> REVOKED: human revokes
   APPROVED --> PUBLISHING: cron claims (compare-and-set)
-  PUBLISHING --> APPROVED: transient error, retry and resume
-  PUBLISHING --> PUBLISHED: all segments read back identical
-  PUBLISHING --> RECONCILE_MISMATCH: Threads shows different text
-  PUBLISHING --> FAILED: gate or fatal error
+  PUBLISHING --> APPROVED: transient 5xx/429, resumable retry
+  PUBLISHING --> PUBLISHED: all segments read back byte-identical
+  PUBLISHING --> RECONCILE_MISMATCH: live Threads text differs from approved bytes
+  PUBLISHING --> FAILED: integrity, drift, daily cap, or fatal API error
   FAILED --> DRAFT: human reopens
   REVOKED --> DRAFT: human reopens
 ```
 
-### Approve what you saw
+### Hash-Locked Approval & Post-Publish Reconciliation
 
 ```mermaid
 sequenceDiagram
-  participant Agent
+  participant Agent as AI Agent (Maker)
   participant TG as threadsgate
-  participant Human
-  participant Threads
-  Agent->>TG: batch (segments, slot, policy)
-  TG->>TG: normalize line endings, lint, sha256(canonical post)
-  Human->>TG: GET post (sees text plus content_sha256)
-  Human->>TG: POST approve {content_sha256}
+  participant Human as Human (Checker)
+  participant Threads as Meta Threads API
+  Agent->>TG: POST /api/agent/batches (segments, slot, policy)
+  TG->>TG: normalize CRLF->LF, lint, sha256(canonical payload)
+  Human->>TG: GET /app/ (inspects rendered preview + content_sha256)
+  Human->>TG: POST /approve {content_sha256}
   TG->>TG: UPDATE ... WHERE status='DRAFT' AND content_sha256=?
-  Note over TG: cron at slot time
-  TG->>TG: recompute hash, must equal approved hash
-  TG->>TG: re-lint against current brand policy
-  TG->>Threads: create container 1F, publish
-  TG->>Threads: create container 2F (reply_to 1F), publish
-  TG->>Threads: GET each post's text
-  TG->>TG: byte compare, PUBLISHED or RECONCILE_MISMATCH
+  Note over TG: Cron triggers at scheduled_at
+  TG->>TG: recompute SHA-256 == approved_sha256 & re-lint against active policy
+  TG->>Threads: create & publish 1F container (text / image / carousel)
+  TG->>Threads: create & publish 2F reply container (reply_to_id = 1F)
+  TG->>Threads: GET each published media object's live text
+  TG->>TG: byte-for-byte compare -> PUBLISHED or RECONCILE_MISMATCH
 ```
 
-## Controls
+### Control Matrix
 
-| Control | Where it is enforced |
-|---|---|
-| Separation of duties: the agent cannot approve, revoke, reopen or connect accounts | [`src/services/posts.ts`](src/services/posts.ts), route zones in [`src/index.ts`](src/index.ts) |
-| Approval is bound to a SHA-256 of the exact content, and any edit voids it | conditional `UPDATE` in [`src/store.ts`](src/store.ts) |
-| Integrity: the publisher recomputes the hash before release | [`src/services/publisher.ts`](src/services/publisher.ts) |
-| The maker cannot change the checker's rulebook: agent policy changes stay **pending** until a human accepts a field-by-field diff (hash-bound), and approvals are blocked until a new brand's policy is acknowledged | `upsertPolicy` / `ackPolicy` in [`src/services/posts.ts`](src/services/posts.ts), banner in the simulator |
-| Policy drift: content is re-linted against the brand's current policy at release | publisher |
-| Stale slots (more than 2h late) are never published | publisher |
-| Daily cap per brand, counted in the brand's local day | publisher |
-| Resumable chains: progress is saved after every segment, so a retry never re-posts 1F | publisher |
-| Crash safety: rows stuck in `PUBLISHING` go to `FAILED` for a human to decide, never auto-retried | publisher |
-| Read-back reconciliation: each published segment's text is compared byte for byte | publisher |
-| Exact bytes: the only transformation applied is CRLF → LF; no trimming, no Unicode normalization | [`src/core/text.ts`](src/core/text.ts) |
-| Media hygiene: images with EXIF/XMP/C2PA metadata are **rejected**, never silently stripped | [`src/core/media.ts`](src/core/media.ts) |
-| Tokens are encrypted with AES-GCM at rest and refreshed weekly | [`src/services/accounts.ts`](src/services/accounts.ts) |
-| OAuth state is HMAC-signed, expires after 10 minutes, and is bound to the approver who started the flow | accounts |
-| Append-only audit trail for every state change | `audit_log` table |
+| Control | Enforcement |
+| :--- | :--- |
+| **Maker-Checker route isolation** — agent key cannot approve, revoke, reopen, promote policies, or connect OAuth | [`src/services/posts.ts`](src/services/posts.ts), [`src/index.ts`](src/index.ts) |
+| **Hash-locked approval (`content_sha256`)** — stale views return `409 STALE_VIEW`; any later edit voids `APPROVED` back to `DRAFT` | Conditional `UPDATE` in [`src/store.ts`](src/store.ts) |
+| **Rulebook immutability** — agent policy updates land in `pending_policy` until a human accepts the hash-bound diff | `upsertPolicy` / `ackPolicy` in [`src/services/posts.ts`](src/services/posts.ts) |
+| **Release-time integrity & policy-drift re-check** — publisher recomputes SHA-256 and re-lints against active policy before release | [`src/services/publisher.ts`](src/services/publisher.ts) |
+| **Resumable multi-segment chains & double-post guard** — per-segment progress is persisted; rows stuck in `PUBLISHING` fail closed | [`src/services/publisher.ts`](src/services/publisher.ts) |
+| **Stale-slot circuit breaker & local-day cap** — slots `> 2h` late never auto-fire; daily cap enforced in brand's IANA timezone | [`src/services/publisher.ts`](src/services/publisher.ts) |
+| **Zero-metadata media gate** — rejects PNG/JPEG/WebP carrying EXIF, XMP, IPTC, ICC, or C2PA markers | [`src/core/media.ts`](src/core/media.ts), [`scripts/strip_exif.py`](scripts/strip_exif.py) |
+| **Encrypted credentials & signed OAuth state** — AES-GCM encrypted tokens at rest (`TOKEN_ENC_KEY`) with weekly auto-refresh; 10-min HMAC `state` | [`src/services/accounts.ts`](src/services/accounts.ts), [`src/lib/crypto.ts`](src/lib/crypto.ts) |
+| **100% parameterized SQL & DOM-only UI** — `.prepare().bind()` across all D1 queries; zero dynamic `innerHTML` | [`src/store.ts`](src/store.ts), [`src/ui/dom.ts`](src/ui/dom.ts) |
 
-### Lint
+---
 
-**P0 findings block approval:**
-- empty post or empty segment
-- more than 500 characters (emoji count as UTF-8 bytes, per Meta)
-- more than 5 links
-- unfilled placeholder (`{{x}}`, `[TODO]`, `[待…填入]`)
-- banned term
-- links in the root post when the brand forbids them
-- forbidden domains, or reply links outside the brand allowlist
-- missing AI label when the brand requires it
+## Brand Policy Contract & Linter
 
-**P1 findings are formatting hints:**
-- Markdown artifacts
-- trailing or edge whitespace
-- 3+ consecutive blank lines
-- a paragraph over 220 characters ("wall of text")
-- missing alt text
-
-## Brand policy contract
-
-Each brand keeps its policy in its **own private repo**, under the `threads` key of the `AGENTS.md` policy JSON block. The agent sends the policy with each batch, but sending is only a **proposal**:
-
-```mermaid
-stateDiagram-v2
-  [*] --> Unacknowledged: agent registers brand
-  Unacknowledged --> Active: human acknowledges (approvals unlocked)
-  Active --> Pending: agent sends a different policy
-  Pending --> Active: human accepts diff (promote + re-lint open posts)
-  Pending --> Active: human rejects (old policy kept)
-```
-
-Lint, approvals and publishing always use the **active** policy.
+Each brand defines its own rules in JSON (kept in the brand's private repository and proposed with each batch). Lint, approvals, and publishing always enforce the **human-acknowledged active policy**:
 
 ```json
 {
-  "banned_terms": ["game-changer"],
   "threads": {
     "brand_id": "acme",
-    "display_name": "Acme",
-    "timezone": "Asia/Hong_Kong",
-    "slots": ["08:30", "12:30", "19:30"],
+    "display_name": "Acme Pay",
+    "timezone": "Europe/London",
+    "slots": ["08:30", "12:30", "18:30"],
     "max_posts_per_day": 3,
     "primary_post_max_links": 0,
-    "reply_link_allowed_domains": ["acme.example"],
-    "forbidden_link_domains": ["pages.dev", "workers.dev"],
-    "banned_terms": [],
+    "reply_link_allowed_domains": ["acmepay.example.com"],
+    "forbidden_link_domains": ["pages.dev", "workers.dev", "bit.ly"],
+    "banned_terms": ["guaranteed yield", "risk-free returns"],
     "require_ai_label": false
   }
 }
 ```
 
-## API
+- **P0 findings (block approval & release):** empty post/segment, `> 500` Meta-weighted characters, `> 5` links, unfilled placeholders (`{{var}}`, `[TODO]`), banned terms, links (including bare domains like `acme.com`) in `1F` when `primary_post_max_links == 0`, forbidden domains, reply links outside `reply_link_allowed_domains`, or missing AI disclosure when required.
+- **P1 findings (non-blocking formatting warnings with 1-click fixes):** Markdown artifacts (`**bold**`), trailing/edge whitespace, `3+` consecutive blank lines, paragraphs `> 220` characters, or missing image `alt_text`.
 
-| Zone | Auth | Endpoints |
-|---|---|---|
-| Agent (maker) | `Authorization: Bearer $AGENT_API_KEY` | `PUT /api/agent/brands`, `PUT /api/agent/media` (raw image body), `POST /api/agent/batches`, `GET /api/agent/posts?brand=`, `GET` and `PATCH /api/agent/posts/:id` (DRAFT only) |
-| Human (checker) | Cloudflare Access | `GET /api/human/me`, `GET /api/human/brands?brand=`, `GET /api/human/posts?brand=`, `GET` and `PATCH /api/human/posts/:id`, `POST .../approve` `{content_sha256}`, `POST .../revoke`, `POST .../reopen`, `GET .../audit`, `POST /api/human/brands/:id/policy/ack` `{policy_sha256}`, `POST /api/human/brands/:id/policy/reject` `{policy_sha256}`, `GET /oauth/start?brand=` |
-| Public | none | `GET /media/:sha256.:ext`, `GET /demo/` (offline simulator demo, no server data), `GET /healthz` |
+---
 
-Batch example:
+## Connecting Your AI Agent (`SKILL.md`)
 
-```json
-{
-  "batch_id": "2026-W50",
-  "policy": { "...": "brand threads policy" },
-  "posts": [
-    {
-      "client_ref": "mon-am",
-      "local_date": "2026-12-07",
-      "slot": "08:30",
-      "segments": [
-        { "text": "Three things to check this month.\n\nFirst, your pension statement." },
-        { "text": "Checklist: https://acme.example/check" }
-      ]
-    }
-  ]
-}
+Point **Google Antigravity**, **Claude Code**, **Cursor**, or **Codex** at [`skills/threadsgate/SKILL.md`](skills/threadsgate/SKILL.md), or copy it into `.agents/skills/threadsgate/SKILL.md`:
+
+```bash
+# 1. Sanitize slides to mobile screen-cap geometry with 0% EXIF/XMP/C2PA metadata
+python3 scripts/strip_exif.py --screencap ./slides/
+
+# 2. Upload clean image bytes (content-addressed by SHA-256)
+curl -fsSL -X PUT "$THREADSGATE_URL/api/agent/media" \
+  -H "Authorization: Bearer $THREADSGATE_AGENT_KEY" \
+  -H "Content-Type: image/jpeg" \
+  --data-binary "@./slides/slide-01.jpg"
+
+# 3. Submit an idempotent draft batch (1F + 2F reply chain)
+curl -fsSL -X POST "$THREADSGATE_URL/api/agent/batches" \
+  -H "Authorization: Bearer $THREADSGATE_AGENT_KEY" \
+  -H "Content-Type: application/json" \
+  -d @batch.json
 ```
 
-## Setup
+### API Surface
 
-1. **Cloudflare resources**
+| Zone | Authentication | Endpoints |
+| :--- | :--- | :--- |
+| **Agent (Maker)** | `Authorization: Bearer $AGENT_API_KEY` | `PUT /api/agent/brands`, `PUT /api/agent/media`, `POST /api/agent/batches`, `GET /api/agent/posts?brand=`, `GET` & `PATCH /api/agent/posts/:id` (`DRAFT` only) |
+| **Human (Checker)** | Cloudflare Access JWT + `APPROVER_EMAILS` | `GET /api/human/me`, `GET /api/human/brands/list`, `GET /api/human/brands?brand=`, `GET /api/human/posts?brand=`, `GET` & `PATCH /api/human/posts/:id`, `PUT /api/human/media`, `POST .../approve` `{content_sha256}`, `POST .../revoke`, `POST .../reopen`, `GET .../audit`, `POST /api/human/brands/:id/policy/ack`, `POST .../policy/reject`, `GET /oauth/start?brand=` |
+| **Public** | None | `GET /media/:sha256.:ext` (`GET` & `HEAD`), `GET /demo/` (in-browser sandbox, zero server data), `GET /healthz` |
+
+---
+
+## Self-Hosting Setup (5 Minutes on Cloudflare)
+
+1. **Provision D1 & R2**
    ```bash
    npm ci
-   npx wrangler d1 create threadsgate          # put the id into wrangler.jsonc
+   npx wrangler d1 create threadsgate          # paste database_id into wrangler.jsonc
    npx wrangler r2 bucket create threadsgate-media
    npm run db:migrate:remote
    ```
-2. **Secrets**
+2. **Configure Worker Secrets** *(zero operator emails, hostnames, or tokens live in git)*
    ```bash
    openssl rand -base64 32 | npx wrangler secret put TOKEN_ENC_KEY
    openssl rand -base64 32 | npx wrangler secret put STATE_HMAC_KEY
    openssl rand -hex 32    | npx wrangler secret put AGENT_API_KEY
    npx wrangler secret put THREADS_APP_ID
    npx wrangler secret put THREADS_APP_SECRET
-   # Deployment-specific values are secrets too, so the public config stays operator-neutral
-   npx wrangler secret put APPROVER_EMAILS     # comma-separated
+   npx wrangler secret put APPROVER_EMAILS     # comma-separated human checker emails
    npx wrangler secret put PUBLIC_BASE_URL     # e.g. https://threadsgate.<subdomain>.workers.dev
+   npx wrangler secret put ACCESS_TEAM_DOMAIN  # <team>.cloudflareaccess.com
+   npx wrangler secret put ACCESS_AUD          # Cloudflare Access Application AUD tag
    ```
-3. **Cloudflare Access.** Create a self-hosted application on the Worker hostname, with an Allow policy for your approver emails. Then add **Bypass** policies for `/api/agent/*`, `/media/*`, `/demo/*` and `/healthz`. Threads must be able to fetch images, and the agent authenticates with its bearer key. Store the application AUD and your team domain as the `ACCESS_AUD` and `ACCESS_TEAM_DOMAIN` secrets.
-4. **Meta app.**
-   - Create an app with the Threads use case.
-   - Add the redirect URI `${PUBLIC_BASE_URL}/oauth/callback`.
-   - Add each brand account as a **Threads Tester**. The account accepts the invite in Threads → Settings → Account → Website permissions.
-   - Testers can grant all permissions without App Review. That is enough for publishing to your own accounts.
-5. **Deploy and connect.** Run `npm run deploy`. Register the brand policy, acknowledge it in the simulator, then open `/oauth/start?brand=<id>` as an approver.
+3. **Cloudflare Access Policy**
+   - Create a Self-Hosted Application on your Worker hostname with an **Allow** policy for your approver emails.
+   - Add **Bypass** policies for `/api/agent/*`, `/media/*`, `/demo/*`, and `/healthz` so Meta's media crawler can fetch images and your agent authenticates via bearer token.
+4. **Meta Developer App (One App Serves All Brands)**
+   - Create an app at `developers.facebook.com` with the **Access the Threads API** use case and enable `threads_basic`, `threads_content_publish`, `threads_read_replies`, `threads_manage_replies`, and `threads_manage_insights`.
+   - Set Redirect Callback URL to `${PUBLIC_BASE_URL}/oauth/callback`.
+   - Under **App roles → Roles**, invite each brand's Threads handle as a **Threads Tester** and accept inside the Threads mobile/web app (*Settings → Account → Website permissions → Invitations*). Development-mode Tester roles work immediately for all your own brand accounts without waiting for Meta App Review.
+5. **Deploy & Connect**
+   ```bash
+   npm run deploy
+   ```
+   Push your first batch (or `PUT /api/agent/brands`), acknowledge the brand policy banner in `/app/`, and open `/oauth/start?brand=<brand_id>` once per account.
 
-Local development: copy `.dev.vars.example` to `.dev.vars`, run `npm run db:migrate:local`, then `npm run dev`.
-
-## Known limitations
-
-- **Character counting for CJK and complex emoji sequences** follows Meta's documented rule and has not yet been calibrated against live posts. Phase 0 will turn real read-backs into fixtures.
-- **No webhooks.** They require a Live-mode app and business verification, so reply handling (Phase 2) will poll.
-- **No DMs.** Threads has no public messaging API. Any tool that claims Threads DM automation is not using the official API.
-- **One Meta app serves all brands.** This is simpler to operate, but a problem with that app affects every brand.
-
-## Development
+### Local Development & Verification
 
 ```bash
-npm run verify   # tsc + vitest + governance policy check
+cp .dev.vars.example .dev.vars
+npm run db:migrate:local
+npm run dev
+
+# Full typecheck + 57 unit/governance tests + UI bundle +offline single-file demo + policy gate:
+npm run verify
+npm run build:demo   # emits dist/simulator-demo.html
 ```
 
-The `.agents/` directory and `scripts/` hold the [Automated Enterprise](https://github.com/PerryHKG/automated-enterprise) maker-checker kernel used to build this repo. `AGENTS.md` is the engine's policy cartridge.
+---
+
+## Known Platform Boundaries
+
+- **Official API only:** uses only documented `graph.threads.com` endpoints. Threads has no public DM API; any tool promising Threads DM automation relies on unofficial private endpoints or browser scraping.
+- **Polling vs. Webhooks:** Development-mode Meta apps serve multiple owned accounts cleanly without App Review, whereas live webhooks require business verification.
+- **Character counting calibration:** emoji byte-length and code-point counting follow Meta's documented rule; edge-case ZWJ/CJK read-back fixtures can be added in [`test/core.test.ts`](test/core.test.ts).
+
+---
+
+## Origin & Author
+
+Built by **[Perry](https://github.com/PerryHKG)** — a Tier-1 global banking regional governance and process architect building AI-native operator tools.
+
+`threadsgate` grew out of running multiple live Threads accounts alongside a demanding day job: AI agents made content drafting effortless, yet the last mile still meant either tedious phone copy-pasting or unsafe autonomous posting. Bringing institutional **Maker-Checker** controls, cryptographic hash locks, and post-publish reconciliation to lightweight serverless tooling turned daily publishing into a 30-second mobile sign-off.
+
+Built atop the [Automated Enterprise](https://github.com/PerryHKG/automated-enterprise) multi-agent governance kernel. Always glad to connect with builders, operators, and frontier AI teams working on agentic reliability, human-in-the-loop governance, and high-leverage productivity systems — open an issue or reach out via [@PerryHKG](https://github.com/PerryHKG).
 
 ## License
 

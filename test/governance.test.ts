@@ -4,19 +4,19 @@ import type { Principal } from "../src/lib/auth";
 import { ackPolicy, approvePost, editPost, HttpError, ingestBatch, rejectPolicy, reopenPost, revokePost, upsertPolicy, type PostDeps } from "../src/services/posts";
 import { publishDue, type PublisherDeps } from "../src/services/publisher";
 import { tokenDecryptor } from "../src/services/accounts";
-import { FakeThreads, STREETCOMP_POLICY } from "./fixtures";
+import { ACME_POLICY, FakeThreads } from "./fixtures";
 import { MemoryStore } from "./memory-store";
 
 const AGENT: Principal = { kind: "agent" };
-const HUMAN: Principal = { kind: "human", email: "perry@example.com" };
+const HUMAN: Principal = { kind: "human", email: "approver@example.com" };
 const KEY = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
 
 // Saturday 2026-12-05 22:00 HKT
 let clock = new Date("2026-12-05T14:00:00.000Z");
 const now = () => new Date(clock);
 
-const ONE_F = "打工仔留意：\n\n今個月有三件事要做。\n\n第一，查清楚強積金。";
-const TWO_F = "詳細清單 👉 https://streetcomp.hk/mpf";
+const ONE_F = "財務團隊留意：\n\n今個月有三項跨境結算設定要核對。\n\n第一，查清楚週末匯差。";
+const TWO_F = "詳細清單 👉 https://acme.example.com/fx-audit";
 
 function postDeps(store: MemoryStore): PostDeps {
   return { store, now, mediaExists: async () => true };
@@ -35,7 +35,7 @@ async function expectHttp(p: Promise<unknown>, status: number, code: string) {
 async function seed(store: MemoryStore, segments = [ONE_F, TWO_F], slot = "08:30", date = "2026-12-07", ack = true) {
   const { policy, results } = await ingestBatch(postDeps(store), AGENT, {
     batch_id: "2026-W50",
-    policy: STREETCOMP_POLICY,
+    policy: ACME_POLICY,
     posts: [{ client_ref: `${date}-${slot}`, local_date: date, slot, segments: segments.map((text) => ({ text })) }],
   });
   if (ack && !policy.acked) await ackPolicy(postDeps(store), HUMAN, policy.brand_id, { policy_sha256: policy.active_sha256 });
@@ -45,8 +45,8 @@ async function seed(store: MemoryStore, segments = [ONE_F, TWO_F], slot = "08:30
 async function connect(store: MemoryStore) {
   const enc = await encryptSecret("long-lived-token", KEY);
   await store.setBrandToken(
-    "streetcomp",
-    { token_ciphertext: enc.ciphertext, token_iv: enc.iv, token_expires_at: "2027-02-01T00:00:00.000Z", token_refreshed_at: clock.toISOString(), threads_user_id: "1789", threads_username: "streetcomp" },
+    "acme",
+    { token_ciphertext: enc.ciphertext, token_iv: enc.iv, token_expires_at: "2027-02-01T00:00:00.000Z", token_refreshed_at: clock.toISOString(), threads_user_id: "1789", threads_username: "acmepay" },
     clock.toISOString(),
   );
 }
@@ -75,7 +75,7 @@ describe("maker-checker: ingest, edit, approve", () => {
   });
 
   it("only the agent may submit batches", async () => {
-    await expectHttp(ingestBatch(postDeps(store), HUMAN, { batch_id: "x", policy: STREETCOMP_POLICY, posts: [{}] }), 403, "AGENT_ONLY");
+    await expectHttp(ingestBatch(postDeps(store), HUMAN, { batch_id: "x", policy: ACME_POLICY, posts: [{}] }), 403, "AGENT_ONLY");
   });
 
   it("agent can never approve", async () => {
@@ -102,8 +102,8 @@ describe("maker-checker: ingest, edit, approve", () => {
     expect(store.auditLog.map((a) => a.action)).toContain("post.edited_approval_voided");
   });
 
-  it("P0 lint blocks approval (legacy placeholder)", async () => {
-    const r = await seed(store, [ONE_F, "連結：[待主席填入自有品牌網域，如 streetcomp.hk]"]);
+  it("P0 lint blocks approval (unfilled placeholder)", async () => {
+    const r = await seed(store, [ONE_F, "連結：[待填入自有品牌網域，如 acme.example.com]"]);
     expect(r.lint.map((f) => f.code)).toContain("UNFILLED_PLACEHOLDER");
     await expectHttp(approvePost(postDeps(store), HUMAN, r.post_id, { content_sha256: r.content_sha256 }), 422, "LINT_BLOCKING");
   });
@@ -154,7 +154,7 @@ describe("publisher", () => {
       },
     };
     store.forcePolicy(
-      { id: "streetcomp", display_name: "Streetcomp", timezone: "Asia/Hong_Kong", policy_json: JSON.stringify(STREETCOMP_POLICY), policy_sha256: "x" },
+      { id: "acme", display_name: "Acme", timezone: "Asia/Hong_Kong", policy_json: JSON.stringify(ACME_POLICY), policy_sha256: "x" },
       clock.toISOString(),
     );
     await connect(store);
@@ -256,7 +256,7 @@ describe("publisher", () => {
     await approved([ONE_F], "08:30");
     await approved([ONE_F + "!"], "12:30");
     store.forcePolicy(
-      { id: "streetcomp", display_name: "Streetcomp", timezone: "Asia/Hong_Kong", policy_json: JSON.stringify({ ...STREETCOMP_POLICY, max_posts_per_day: 1 }), policy_sha256: "y" },
+      { id: "acme", display_name: "Acme", timezone: "Asia/Hong_Kong", policy_json: JSON.stringify({ ...ACME_POLICY, max_posts_per_day: 1 }), policy_sha256: "y" },
       clock.toISOString(),
     );
     atSlot();
@@ -268,7 +268,7 @@ describe("publisher", () => {
   it("policy drift: re-lints against the current brand policy at publish time", async () => {
     await approved([ONE_F, TWO_F]);
     store.forcePolicy(
-      { id: "streetcomp", display_name: "Streetcomp", timezone: "Asia/Hong_Kong", policy_json: JSON.stringify({ ...STREETCOMP_POLICY, banned_terms: ["強積金"] }), policy_sha256: "z" },
+      { id: "acme", display_name: "Acme", timezone: "Asia/Hong_Kong", policy_json: JSON.stringify({ ...ACME_POLICY, banned_terms: ["匯差"] }), policy_sha256: "z" },
       clock.toISOString(),
     );
     atSlot();
@@ -279,7 +279,7 @@ describe("publisher", () => {
     const sha = (c: string) => c.repeat(64);
     const { results: r } = await ingestBatch({ store, now, mediaExists: async () => true }, AGENT, {
       batch_id: "w",
-      policy: STREETCOMP_POLICY,
+      policy: ACME_POLICY,
       posts: [{ local_date: "2026-12-07", slot: "08:30", segments: [{ text: ONE_F, media: [{ sha256: sha("a"), ext: "png", alt_text: "chart" }, { sha256: sha("b"), ext: "jpg", alt_text: "table" }] }] }],
     });
     await approvePost({ store, now, mediaExists: async () => true }, HUMAN, r[0]!.post_id, { content_sha256: r[0]!.content_sha256 });
@@ -315,23 +315,23 @@ describe("policy changes need human acknowledgement (maker cannot edit the check
   it("a new brand's policy blocks approvals until a human acknowledges it", async () => {
     const r = await seed(store, undefined, undefined, undefined, false);
     await expectHttp(approvePost(postDeps(store), HUMAN, r.post_id, { content_sha256: r.content_sha256 }), 409, "POLICY_UNACKED");
-    const b = (await store.getBrand("streetcomp"))!;
-    await expectHttp(ackPolicy(postDeps(store), AGENT, "streetcomp", { policy_sha256: b.policy_sha256 }), 403, "HUMAN_ONLY");
-    await expectHttp(ackPolicy(postDeps(store), HUMAN, "streetcomp", { policy_sha256: "0".repeat(64) }), 409, "STALE_VIEW");
-    const st = await ackPolicy(postDeps(store), HUMAN, "streetcomp", { policy_sha256: b.policy_sha256 });
+    const b = (await store.getBrand("acme"))!;
+    await expectHttp(ackPolicy(postDeps(store), AGENT, "acme", { policy_sha256: b.policy_sha256 }), 403, "HUMAN_ONLY");
+    await expectHttp(ackPolicy(postDeps(store), HUMAN, "acme", { policy_sha256: "0".repeat(64) }), 409, "STALE_VIEW");
+    const st = await ackPolicy(postDeps(store), HUMAN, "acme", { policy_sha256: b.policy_sha256 });
     expect(st).toMatchObject({ acked: true, pending_sha256: null });
     expect((await approvePost(postDeps(store), HUMAN, r.post_id, { content_sha256: r.content_sha256 })).status).toBe("APPROVED");
   });
 
   it("an agent-side policy change stays pending; lint keeps using the active policy", async () => {
     await seed(store);
-    const before = (await store.getBrand("streetcomp"))!;
-    const loosened = { ...STREETCOMP_POLICY, banned_terms: [] as string[], max_posts_per_day: 20 };
+    const before = (await store.getBrand("acme"))!;
+    const loosened = { ...ACME_POLICY, banned_terms: [] as string[], max_posts_per_day: 20 };
     const st = await upsertPolicy(postDeps(store), AGENT, loosened);
     expect(st.active_sha256).toBe(before.policy_sha256);
     expect(st.pending_sha256).not.toBeNull();
     expect(st.acked).toBe(true);
-    expect(JSON.parse((await store.getBrand("streetcomp"))!.policy_json).max_posts_per_day).toBe(STREETCOMP_POLICY.max_posts_per_day);
+    expect(JSON.parse((await store.getBrand("acme"))!.policy_json).max_posts_per_day).toBe(ACME_POLICY.max_posts_per_day);
     expect(store.auditLog.map((a) => a.action)).toContain("brand.policy_proposed");
     // Re-proposing the same change is a no-op (no audit spam)
     await upsertPolicy(postDeps(store), AGENT, loosened);
@@ -340,55 +340,55 @@ describe("policy changes need human acknowledgement (maker cannot edit the check
 
   it("promotion is hash-bound and re-lints open posts; rejection keeps the active policy", async () => {
     const r = await seed(store);
-    const stricter = { ...STREETCOMP_POLICY, banned_terms: [...STREETCOMP_POLICY.banned_terms, "強積金"] };
+    const stricter = { ...ACME_POLICY, banned_terms: [...ACME_POLICY.banned_terms, "匯差"] };
     const proposed = await upsertPolicy(postDeps(store), AGENT, stricter);
-    await expectHttp(ackPolicy(postDeps(store), HUMAN, "streetcomp", { policy_sha256: proposed.active_sha256 }), 409, "STALE_VIEW");
-    await expectHttp(rejectPolicy(postDeps(store), AGENT, "streetcomp", { policy_sha256: proposed.pending_sha256 }), 403, "HUMAN_ONLY");
+    await expectHttp(ackPolicy(postDeps(store), HUMAN, "acme", { policy_sha256: proposed.active_sha256 }), 409, "STALE_VIEW");
+    await expectHttp(rejectPolicy(postDeps(store), AGENT, "acme", { policy_sha256: proposed.pending_sha256 }), 403, "HUMAN_ONLY");
 
-    const st = await ackPolicy(postDeps(store), HUMAN, "streetcomp", { policy_sha256: proposed.pending_sha256 });
+    const st = await ackPolicy(postDeps(store), HUMAN, "acme", { policy_sha256: proposed.pending_sha256 });
     expect(st).toMatchObject({ active_sha256: proposed.pending_sha256, pending_sha256: null, acked: true });
     const post = (await store.getPost(r.post_id))!;
     expect(post.policy_sha256).toBe(proposed.pending_sha256);
     expect(JSON.parse(post.lint_json).map((f: { code: string }) => f.code)).toContain("BANNED_TERM");
 
-    const again = await upsertPolicy(postDeps(store), AGENT, STREETCOMP_POLICY);
-    const rejected = await rejectPolicy(postDeps(store), HUMAN, "streetcomp", { policy_sha256: again.pending_sha256 });
+    const again = await upsertPolicy(postDeps(store), AGENT, ACME_POLICY);
+    const rejected = await rejectPolicy(postDeps(store), HUMAN, "acme", { policy_sha256: again.pending_sha256 });
     expect(rejected).toMatchObject({ active_sha256: proposed.pending_sha256, pending_sha256: null });
     expect(store.auditLog.map((a) => a.action)).toEqual(expect.arrayContaining(["brand.policy_promoted", "brand.policy_rejected"]));
   });
 
   it("lists all registered brands with live draft/approved counts and OAuth status for the top-left switcher", async () => {
-    const sc = await seed(store);
+    const ac = await seed(store);
     await connect(store);
-    await approvePost(postDeps(store), HUMAN, sc.post_id, { content_sha256: sc.content_sha256 });
+    await approvePost(postDeps(store), HUMAN, ac.post_id, { content_sha256: ac.content_sha256 });
 
-    const splitquotePolicy = {
-      ...STREETCOMP_POLICY,
-      brand_id: "splitquote",
-      display_name: "SplitQuote HK",
-      reply_link_allowed_domains: ["splitquote-hk.pages.dev"],
+    const atelierPolicy = {
+      ...ACME_POLICY,
+      brand_id: "atelier",
+      display_name: "Atelier Kōbō",
+      reply_link_allowed_domains: ["atelierkobo.example"],
     };
     await ingestBatch(postDeps(store), AGENT, {
-      batch_id: "2026-W50-sq",
-      policy: splitquotePolicy,
+      batch_id: "2026-W50-at",
+      policy: atelierPolicy,
       posts: [
-        { client_ref: "sq-1", local_date: "2026-12-08", slot: "08:30", segments: [{ text: ONE_F }] },
-        { client_ref: "sq-2", local_date: "2026-12-08", slot: "19:30", segments: [{ text: ONE_F }] },
+        { client_ref: "at-1", local_date: "2026-12-08", slot: "08:30", segments: [{ text: ONE_F }] },
+        { client_ref: "at-2", local_date: "2026-12-08", slot: "19:30", segments: [{ text: ONE_F }] },
       ],
     });
 
     const summaries = await store.listBrands();
     expect(summaries).toHaveLength(2);
-    expect(summaries.find((b) => b.id === "streetcomp")).toMatchObject({
-      id: "streetcomp",
-      threads_username: "streetcomp",
+    expect(summaries.find((b) => b.id === "acme")).toMatchObject({
+      id: "acme",
+      threads_username: "acmepay",
       connected: true,
       policy_acked: true,
       draft_count: 0,
       approved_count: 1,
     });
-    expect(summaries.find((b) => b.id === "splitquote")).toMatchObject({
-      id: "splitquote",
+    expect(summaries.find((b) => b.id === "atelier")).toMatchObject({
+      id: "atelier",
       connected: false,
       policy_acked: false,
       draft_count: 2,

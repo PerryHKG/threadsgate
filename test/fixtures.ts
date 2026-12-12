@@ -1,14 +1,14 @@
 import type { BrandPolicy } from "../src/core/policy";
 import type { ThreadsPort } from "../src/services/publisher";
 
-export const STREETCOMP_POLICY: BrandPolicy = {
-  brand_id: "streetcomp",
-  display_name: "Streetcomp",
+export const ACME_POLICY: BrandPolicy = {
+  brand_id: "acme",
+  display_name: "Acme",
   timezone: "Asia/Hong_Kong",
   slots: ["08:30", "12:30", "19:30", "21:30"],
   max_posts_per_day: 5,
   primary_post_max_links: 0,
-  reply_link_allowed_domains: ["streetcomp.hk"],
+  reply_link_allowed_domains: ["acme.example.com"],
   forbidden_link_domains: ["pages.dev", "workers.dev"],
   banned_terms: ["game-changer"],
   require_ai_label: false,

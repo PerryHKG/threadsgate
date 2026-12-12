@@ -9,7 +9,7 @@ import { inspectMetadataMarkers, sniffImageExt, type ImageExt } from "../core/me
 import { policyHash, type BrandPolicy } from "../core/policy";
 import { slotToUtcIso, utcToLocal } from "../core/schedule";
 import type { BrandSummary } from "../store";
-import { SPLITQUOTE_DEMO_POLICY, STREETCOMP_DEMO_POLICY, demoPosts } from "./demo-data";
+import { ACME_DEMO_POLICY, ATELIER_DEMO_POLICY, demoPosts } from "./demo-data";
 
 export type { BrandSummary };
 export type Status = "DRAFT" | "APPROVED" | "PUBLISHING" | "PUBLISHED" | "FAILED" | "RECONCILE_MISMATCH" | "REVOKED";
@@ -184,29 +184,29 @@ export class DemoApi implements Api {
 
   constructor() {
     this.ready = (async () => {
-      const scSha = await policyHash(STREETCOMP_DEMO_POLICY);
+      const acmeSha = await policyHash(ACME_DEMO_POLICY);
       // The maker agent "helpfully" tries to loosen two controls; it stays pending until you decide.
-      const scPending: BrandPolicy = { ...STREETCOMP_DEMO_POLICY, primary_post_max_links: 1, banned_terms: ["保證回報"] };
-      const scPendingSha = await policyHash(scPending);
-      this.brandMap.set("streetcomp", {
-        id: "streetcomp",
-        display_name: "Streetcomp",
-        threads_username: "streetcomp.hk",
+      const acmePending: BrandPolicy = { ...ACME_DEMO_POLICY, primary_post_max_links: 1, banned_terms: ["guaranteed yield"] };
+      const acmePendingSha = await policyHash(acmePending);
+      this.brandMap.set("acme", {
+        id: "acme",
+        display_name: "Acme Pay",
+        threads_username: "acmepay",
         connected: true,
-        policy: STREETCOMP_DEMO_POLICY,
-        policySha: scSha,
-        pending: scPending,
-        pendingSha: scPendingSha,
+        policy: ACME_DEMO_POLICY,
+        policySha: acmeSha,
+        pending: acmePending,
+        pendingSha: acmePendingSha,
       });
 
-      const sqSha = await policyHash(SPLITQUOTE_DEMO_POLICY);
-      this.brandMap.set("splitquote", {
-        id: "splitquote",
-        display_name: "拆價王 SplitQuote HK",
-        threads_username: "splitquote.hk",
+      const atSha = await policyHash(ATELIER_DEMO_POLICY);
+      this.brandMap.set("atelier", {
+        id: "atelier",
+        display_name: "Atelier Kōbō 工坊",
+        threads_username: "atelier.kobo",
         connected: true,
-        policy: SPLITQUOTE_DEMO_POLICY,
-        policySha: sqSha,
+        policy: ATELIER_DEMO_POLICY,
+        policySha: atSha,
         pending: null,
         pendingSha: null,
       });
@@ -225,7 +225,7 @@ export class DemoApi implements Api {
   }
   private async getBrandEntry(id: string): Promise<DemoBrandEntry> {
     await this.ready;
-    const b = this.brandMap.get(id) ?? this.brandMap.get("streetcomp")!;
+    const b = this.brandMap.get(id) ?? this.brandMap.get("acme")!;
     return b;
   }
   private audit_(p: Post, action: string, detail?: Record<string, unknown>) {
@@ -380,9 +380,22 @@ export class DemoApi implements Api {
   mediaUrl(m: MediaRef) {
     const cached = this.mediaBlobs.get(`${m.sha256}.${m.ext}`);
     if (cached) return cached;
-    // Demo placeholder image (inline SVG data URL), labelled with the alt text.
-    const label = (m.alt_text ?? m.sha256.slice(0, 8)).replace(/[<>&"']/g, "");
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="720" height="900"><rect width="100%" height="100%" fill="#ebe6dc"/><rect x="36" y="48" width="648" height="804" rx="24" fill="#f7f3eb" stroke="#d5cec0" stroke-width="2"/><text x="50%" y="48%" font-family="system-ui" font-size="30" font-weight="700" text-anchor="middle" fill="#2e2824">${label.slice(0, 22)}</text><text x="50%" y="55%" font-family="system-ui" font-size="20" text-anchor="middle" fill="#77746d">4:5 Mobile Preview · Tap to fit screen</text></svg>`;
+    const raw = (m.alt_text ?? m.sha256.slice(0, 8)).replace(/[<>&"']/g, "");
+    const title = raw.slice(0, 34);
+    const key = m.sha256[0] ?? "a";
+    const metric =
+      key === "a" ? "142 bps" : key === "b" ? "2.1x Hops" : key === "c" ? "SHA-256" : key === "d" ? "90% → 45%" : "3000K";
+    const sub =
+      key === "a"
+        ? "Weekend FX spread delta vs mid-market"
+        : key === "b"
+          ? "Correspondent wire fee leakage"
+          : key === "c"
+            ? "Pre-release treasury maker-checker gate"
+            : key === "d"
+              ? "Seasonal RH wood expansion allowance"
+              : "Layered task + ambient studio lighting";
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="720" height="900" viewBox="0 0 720 900"><rect width="720" height="900" fill="#f5f1e8"/><rect x="36" y="36" width="648" height="828" rx="18" fill="#fcfaf5" stroke="#1f1d1a" stroke-width="2.5"/><line x1="76" y1="126" x2="644" y2="126" stroke="#1f1d1a" stroke-width="2"/><text x="76" y="96" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="20" font-weight="700" letter-spacing="2" fill="#5b554c">THREADSGATE · 4:5 EDITORIAL BRIEF</text><text x="76" y="218" font-family="system-ui,-apple-system,sans-serif" font-size="31" font-weight="800" fill="#181614">${title}</text><rect x="76" y="284" width="568" height="250" rx="14" fill="#181614"/><text x="112" y="420" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="82" font-weight="800" fill="#f7f3eb">${metric}</text><text x="112" y="484" font-family="system-ui,-apple-system,sans-serif" font-size="23" fill="#c9c2b4">${sub}</text><line x1="76" y1="742" x2="644" y2="742" stroke="#d5cec0" stroke-width="1.5"/><text x="76" y="794" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="19" fill="#5b554c">0% EXIF/C2PA · Tap card for full-screen view</text></svg>`;
     return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
   }
 }

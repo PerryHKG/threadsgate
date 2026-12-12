@@ -12,7 +12,7 @@ export interface BrandPolicy {
   /** Local wall-clock publishing slots, "HH:MM", in `timezone`. */
   slots: string[];
   max_posts_per_day: number;
-  /** Max links allowed in the first (root) segment. Streetcomp: 0. */
+  /** Max links allowed in the first (root) segment (e.g. 0 to keep links in 2F replies). */
   primary_post_max_links: number;
   /** If non-empty, links in reply segments must point to one of these domains. */
   reply_link_allowed_domains: string[];

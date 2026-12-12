@@ -6,9 +6,9 @@ import { extractThreadsPolicyFromAgentsMd, parseBrandPolicy, PolicyError } from 
 import { isOnSlot, slotToUtcIso, utcToLocal } from "../src/core/schedule";
 import { countThreadsChars, extractLinks, linkHost, normalizeNewlines } from "../src/core/text";
 import { decryptSecret, encryptSecret, signState, timingSafeEqual, verifyState } from "../src/lib/crypto";
-import { STREETCOMP_POLICY } from "./fixtures";
+import { ACME_POLICY } from "./fixtures";
 
-const codes = (text: string | string[], opts = { isMadeWithAi: false }, policy = STREETCOMP_POLICY) =>
+const codes = (text: string | string[], opts = { isMadeWithAi: false }, policy = ACME_POLICY) =>
   lintSegments(
     (Array.isArray(text) ? text : [text]).map((t) => ({ text: t, media: [] })),
     policy,
@@ -30,36 +30,36 @@ describe("text", () => {
     expect(normalizeNewlines("  x  ")).toBe("  x  ");
   });
   it("extracts scheme and bare-domain links, strips CJK punctuation", () => {
-    expect(extractLinks("睇 https://streetcomp.hk/a。仲有 example.com，")).toEqual(["https://streetcomp.hk/a", "example.com"]);
-    expect(linkHost("WWW.Streetcomp.HK/x")).toBe("www.streetcomp.hk");
+    expect(extractLinks("睇 https://acme.example.com/a。仲有 example.com，")).toEqual(["https://acme.example.com/a", "example.com"]);
+    expect(linkHost("WWW.Acme.Example.COM/x")).toBe("www.acme.example.com");
   });
 });
 
 describe("lint", () => {
   it("passes a clean, well-spaced 1F", () => {
-    expect(codes("今日講三件事。\n\n第一，薪酬要問清楚。\n\n第二，合約要睇細字。")).toEqual([]);
+    expect(codes("今日講三件事。\n\n第一，匯率要問清楚。\n\n第二，合約要睇細字。")).toEqual([]);
   });
   it("blocks over-limit text", () => {
     expect(codes("字".repeat(501))).toContain("P0:OVER_CHAR_LIMIT");
     expect(codes("字".repeat(500))).not.toContain("P0:OVER_CHAR_LIMIT");
   });
   it("blocks links in 1F when primary_post_max_links is 0", () => {
-    expect(codes("see streetcomp.hk")).toContain("P0:PRIMARY_LINK_POLICY");
+    expect(codes("see acme.example.com")).toContain("P0:PRIMARY_LINK_POLICY");
   });
   it("enforces reply allowlist and forbidden free subdomains", () => {
-    expect(codes(["1F", "https://streetcomp.hk/offer"])).toEqual([]);
+    expect(codes(["1F", "https://acme.example.com/audit"])).toEqual([]);
     expect(codes(["1F", "https://foo.pages.dev"])).toContain("P0:FORBIDDEN_DOMAIN");
     expect(codes(["1F", "https://other.com"])).toContain("P0:REPLY_DOMAIN_NOT_ALLOWED");
   });
-  it("blocks unfilled placeholders from the legacy drafts", () => {
-    expect(codes(["1F", "[待主席填入自有品牌網域，如 streetcomp.hk]"])).toContain("P0:UNFILLED_PLACEHOLDER");
+  it("blocks unfilled placeholders from drafts", () => {
+    expect(codes(["1F", "[待填入自有品牌網域，如 acme.example.com]"])).toContain("P0:UNFILLED_PLACEHOLDER");
     expect(codes("Hi {{name}}")).toContain("P0:UNFILLED_PLACEHOLDER");
   });
   it("blocks banned terms case-insensitively", () => {
     expect(codes("A real Game-Changer")).toContain("P0:BANNED_TERM");
   });
   it("requires AI label when policy says so", () => {
-    const p = { ...STREETCOMP_POLICY, require_ai_label: true };
+    const p = { ...ACME_POLICY, require_ai_label: true };
     expect(codes("x", { isMadeWithAi: false }, p)).toContain("P0:AI_LABEL_REQUIRED");
     expect(codes("x", { isMadeWithAi: true }, p)).not.toContain("P0:AI_LABEL_REQUIRED");
   });
@@ -78,7 +78,7 @@ describe("lint", () => {
 });
 
 describe("hash", () => {
-  const base = { brand_id: "streetcomp", segments: [{ text: "a\n\nb", media: [] }], is_made_with_ai: false, topic_tag: null };
+  const base = { brand_id: "acme", segments: [{ text: "a\n\nb", media: [] }], is_made_with_ai: false, topic_tag: null };
   it("is stable under key order", async () => {
     expect(stableStringify({ b: 1, a: { d: 2, c: 3 } })).toBe('{"a":{"c":3,"d":2},"b":1}');
     expect(await canonicalPostHash(base)).toBe(await canonicalPostHash({ ...base }));
@@ -91,25 +91,25 @@ describe("hash", () => {
   it("changes with AI label, topic tag or alt text", async () => {
     const h = await canonicalPostHash(base);
     expect(await canonicalPostHash({ ...base, is_made_with_ai: true })).not.toBe(h);
-    expect(await canonicalPostHash({ ...base, topic_tag: "HKjobs" })).not.toBe(h);
+    expect(await canonicalPostHash({ ...base, topic_tag: "FintechOps" })).not.toBe(h);
   });
 });
 
 describe("policy", () => {
   it("parses and normalizes slots", () => {
-    const p = parseBrandPolicy({ ...STREETCOMP_POLICY, slots: ["19:30", "08:30", "08:30"] });
+    const p = parseBrandPolicy({ ...ACME_POLICY, slots: ["19:30", "08:30", "08:30"] });
     expect(p.slots).toEqual(["08:30", "19:30"]);
   });
   it("rejects invalid timezone, slot and brand id", () => {
-    expect(() => parseBrandPolicy({ ...STREETCOMP_POLICY, timezone: "Mars/Base" })).toThrow(PolicyError);
-    expect(() => parseBrandPolicy({ ...STREETCOMP_POLICY, slots: ["25:00"] })).toThrow(PolicyError);
-    expect(() => parseBrandPolicy({ ...STREETCOMP_POLICY, brand_id: "Street Comp" })).toThrow(PolicyError);
+    expect(() => parseBrandPolicy({ ...ACME_POLICY, timezone: "Mars/Base" })).toThrow(PolicyError);
+    expect(() => parseBrandPolicy({ ...ACME_POLICY, slots: ["25:00"] })).toThrow(PolicyError);
+    expect(() => parseBrandPolicy({ ...ACME_POLICY, brand_id: "Acme Corp" })).toThrow(PolicyError);
   });
   it("extracts the threads policy from an AGENTS.md cartridge and merges banned terms", () => {
     const md = [
       "# Brand cartridge",
       "```json",
-      JSON.stringify({ banned_terms: ["delve into"], threads: { ...STREETCOMP_POLICY, banned_terms: ["game-changer"] } }),
+      JSON.stringify({ banned_terms: ["delve into"], threads: { ...ACME_POLICY, banned_terms: ["game-changer"] } }),
       "```",
     ].join("\n");
     const p = extractThreadsPolicyFromAgentsMd(md);
@@ -204,7 +204,7 @@ describe("ThreadsClient workerd fetch binding", () => {
       if (this !== undefined && this !== globalThis) {
         throw new TypeError("Illegal invocation: function called with incorrect `this` reference.");
       }
-      return new Response(JSON.stringify({ id: "123", username: "streetcomp" }), { status: 200 });
+      return new Response(JSON.stringify({ id: "123", username: "acmepay" }), { status: 200 });
     } as typeof fetch;
 
     const client = new ThreadsClient(
@@ -212,7 +212,7 @@ describe("ThreadsClient workerd fetch binding", () => {
       strictFetch,
     );
     const me = await client.me("tok");
-    expect(me).toEqual({ id: "123", username: "streetcomp" });
+    expect(me).toEqual({ id: "123", username: "acmepay" });
   });
 });
 
@@ -232,4 +232,3 @@ describe("serveMedia HTTP HEAD support", () => {
     expect(res.headers.get("content-length")).toBe("68743");
   });
 });
-

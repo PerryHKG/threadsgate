@@ -12,3 +12,5 @@ pipeline/runs/*
 coverage/
 public/app/app.js
 public/demo/
+__pycache__/
+*.pyc

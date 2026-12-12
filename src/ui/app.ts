@@ -1347,7 +1347,7 @@ async function boot(): Promise<void> {
       (storedBrand && state.brands.some((b) => b.id === storedBrand) ? storedBrand : null) ??
       state.brands.find((b) => b.draft_count > 0)?.id ??
       state.brands[0]?.id ??
-      "streetcomp";
+      "acme";
     await switchBrand(preferred, params.get("week"));
   } catch (e) {
     clear(root);

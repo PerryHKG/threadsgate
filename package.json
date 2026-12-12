@@ -1,6 +1,6 @@
 {
   "name": "threadsgate",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "description": "Governed Threads publishing engine: WYSIWYG simulator, hash-locked maker-checker approval, scheduled publishing and post-publish reconciliation on Cloudflare Workers.",
   "license": "MIT",

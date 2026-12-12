@@ -2,7 +2,7 @@
 -- All timestamps are ISO-8601 UTC strings.
 
 CREATE TABLE IF NOT EXISTS brands (
-  id                  TEXT PRIMARY KEY,           -- e.g. 'streetcomp'
+  id                  TEXT PRIMARY KEY,           -- e.g. 'acme'
   display_name        TEXT NOT NULL,
   timezone            TEXT NOT NULL,              -- IANA, e.g. 'Asia/Hong_Kong'
   policy_json         TEXT NOT NULL,              -- audit snapshot of brand `threads` policy

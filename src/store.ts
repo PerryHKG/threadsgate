@@ -122,6 +122,13 @@ export interface Store {
   revoke(id: string, at: string): Promise<boolean>;
   /** FAILED/REVOKED -> DRAFT with content unchanged; a fresh approval is required. */
   reopen(id: string, at: string): Promise<boolean>;
+  /**
+   * Human "publish now": move the slot to `at` so the post is due immediately (status stays APPROVED,
+   * so the regular atomic `claim` still decides who publishes it).
+   *  - approver = null  : requires status APPROVED and approved_sha256 = content_sha256 = `sha`
+   *  - approver = email : requires status DRAFT and content_sha256 = `sha`; approves and expedites atomically
+   */
+  expedite(id: string, sha: string, approver: string | null, at: string): Promise<boolean>;
   listDue(nowIso: string, limit: number): Promise<PostRow[]>;
   /** Posts left in PUBLISHING (worker crash / timeout) since before `updatedBefore`. */
   listStuckPublishing(updatedBefore: string): Promise<PostRow[]>;
@@ -332,6 +339,26 @@ export class D1Store implements Store {
       )
       .bind(at, id)
       .run();
+    return r.meta.changes === 1;
+  }
+
+  async expedite(id: string, sha: string, approver: string | null, at: string): Promise<boolean> {
+    const r = approver
+      ? await this.db
+          .prepare(
+            `UPDATE posts SET status = 'APPROVED', approved_sha256 = content_sha256, approved_by = ?, approved_at = ?,
+               scheduled_at = ?, updated_at = ?
+             WHERE id = ? AND status = 'DRAFT' AND content_sha256 = ?`,
+          )
+          .bind(approver, at, at, at, id, sha)
+          .run()
+      : await this.db
+          .prepare(
+            `UPDATE posts SET scheduled_at = ?, updated_at = ?
+             WHERE id = ? AND status = 'APPROVED' AND approved_sha256 = ? AND content_sha256 = ?`,
+          )
+          .bind(at, at, id, sha, sha)
+          .run();
     return r.meta.changes === 1;
   }
 

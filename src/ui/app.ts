@@ -356,6 +356,37 @@ async function approve(): Promise<void> {
   });
 }
 
+const PUBLISH_OUTCOME_LABEL: Record<string, string> = {
+  PUBLISHED: "Published — read-back matches the approved text",
+  RECONCILE_MISMATCH: "Published, but Threads shows different text (RECONCILE_MISMATCH) — check the live post",
+  FAILED: "Publish failed",
+  RETRY: "Temporary Threads error — the scheduler will retry within minutes",
+  SKIPPED: "Already being published by the scheduler",
+};
+
+/** Human-only: release immediately through the same publisher gates as the schedule. */
+async function publishNow(): Promise<void> {
+  const p = selected();
+  if (!p || isDirty() || (p.status !== "DRAFT" && p.status !== "APPROVED")) return;
+  const handle = state.brand?.threads_username ?? state.brand?.display_name ?? "this account";
+  if (!window.confirm(`Publish to @${handle} now? This skips the scheduled time.`)) return;
+  await run("Publish now", async () => {
+    const r = await state.api.publishNow(p.id, p.content_sha256);
+    state.selectedId = r.post.id;
+    await loadWeek();
+    if (!state.posts.some((x) => x.id === r.post.id)) {
+      // Slot moved to "now" (possibly another week): show the post where it now lives.
+      state.weekStart = mondayOf(localParts(r.post.scheduled_at).date);
+      state.selectedId = r.post.id;
+      await loadWeek();
+    }
+    await refreshBrands();
+    const label = PUBLISH_OUTCOME_LABEL[r.outcome.result] ?? r.outcome.result;
+    const bad = r.outcome.result === "FAILED" || r.outcome.result === "RECONCILE_MISMATCH";
+    toast(r.outcome.reason && bad ? `${label} (${r.outcome.reason})` : label, bad ? "err" : "ok");
+  });
+}
+
 async function decidePolicy(decision: "accept" | "reject" | "ack"): Promise<void> {
   const b = state.brand;
   if (!b) return;
@@ -1212,6 +1243,18 @@ function renderDecision(p: Post, dirty: boolean, liveLint: LintFinding[]): HTMLE
     return bar;
   }
   const sha = h("code", { class: "sha", title: p.content_sha256 }, `sha256 ${p.content_sha256.slice(0, 12)}…`);
+  const connected = state.brand?.connected ?? false;
+  const publishNowBtn = (extraBlock: boolean, why: string) =>
+    h(
+      "button",
+      {
+        class: "publishnow",
+        onclick: () => void publishNow(),
+        disabled: extraBlock || !connected || state.busy,
+        title: !connected ? "Connect this brand to Threads first" : extraBlock ? why : "Publish immediately instead of waiting for the scheduled slot",
+      },
+      "Publish now",
+    );
   switch (p.status) {
     case "DRAFT":
       append(bar, [
@@ -1220,6 +1263,7 @@ function renderDecision(p: Post, dirty: boolean, liveLint: LintFinding[]): HTMLE
           "div",
           { class: "row" },
           h("button", { class: "ghost", onclick: () => void simple("revoke"), disabled: state.busy }, "Reject"),
+          publishNowBtn(blocking || unacked, unacked ? "Acknowledge the brand policy first" : "Fix P0 findings first"),
           h(
             "button",
             {
@@ -1236,7 +1280,12 @@ function renderDecision(p: Post, dirty: boolean, liveLint: LintFinding[]): HTMLE
     case "APPROVED":
       append(bar, [
         h("div", { class: "muted small" }, `Approved by ${p.approved_by ?? "?"} · `, sha),
-        h("div", { class: "row" }, h("button", { class: "danger", onclick: () => void simple("revoke"), disabled: state.busy }, "Revoke approval")),
+        h(
+          "div",
+          { class: "row" },
+          h("button", { class: "danger", onclick: () => void simple("revoke"), disabled: state.busy }, "Revoke approval"),
+          publishNowBtn(false, ""),
+        ),
       ]);
       break;
     case "REVOKED":

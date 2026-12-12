@@ -22,12 +22,13 @@ import {
   editPost,
   ingestBatch,
   presentPost,
+  publishNowPost,
   reopenPost,
   revokePost,
   upsertPolicy,
   type PostDeps,
 } from "./services/posts";
-import { publishDue } from "./services/publisher";
+import { publishDue, type PublisherDeps } from "./services/publisher";
 import { buildAuthorizeUrl, completeOAuth, refreshTokens, tokenDecryptor } from "./services/accounts";
 
 const MAX_JSON_BYTES = 1024 * 1024;
@@ -61,6 +62,18 @@ function threadsClient(env: Env): ThreadsClient {
     appId: env.THREADS_APP_ID,
     appSecret: env.THREADS_APP_SECRET,
   });
+}
+
+/** One publisher configuration for both the cron and the human "publish now" path. */
+function publisherDeps(env: Env, store: Store): PublisherDeps {
+  return {
+    store,
+    threads: threadsClient(env),
+    decryptToken: tokenDecryptor(env.TOKEN_ENC_KEY),
+    mediaUrl: (m) => `${env.PUBLIC_BASE_URL}/media/${m.sha256}.${m.ext}`,
+    now: () => new Date(),
+    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+  };
 }
 
 function postDeps(env: Env, store: Store): PostDeps {
@@ -127,7 +140,7 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
 
   const store = new D1Store(env.DB);
   const deps = postDeps(env, store);
-  const postId = /^\/api\/(?:agent|human)\/posts\/([\w-]+)(?:\/(approve|revoke|reopen|audit))?$/.exec(pathname);
+  const postId = /^\/api\/(?:agent|human)\/posts\/([\w-]+)(?:\/(approve|revoke|reopen|audit|publish-now))?$/.exec(pathname);
 
   // ---------- Maker (agent) ----------
   if (zone === "agent") {
@@ -200,6 +213,11 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
     if (action === "approve" && method === "POST") return json(presentPost(await approvePost(deps, human, id, await readJson(req))));
     if (action === "revoke" && method === "POST") return json(presentPost(await revokePost(deps, human, id)));
     if (action === "reopen" && method === "POST") return json(presentPost(await reopenPost(deps, human, id)));
+    if (action === "publish-now" && method === "POST") {
+      const r = await publishNowPost(deps, publisherDeps(env, store), human, id, await readJson(req));
+      log("info", "publish_now", { post_id: id, actor: human.email, outcome: r.outcome });
+      return json({ outcome: r.outcome, post: presentPost(r.post) });
+    }
     if (action === "audit" && method === "GET") return json(await store.listAudit(id));
   }
 
@@ -266,14 +284,7 @@ export default {
       );
       return;
     }
-    const outcomes = await publishDue({
-      store,
-      threads,
-      decryptToken: tokenDecryptor(env.TOKEN_ENC_KEY),
-      mediaUrl: (m) => `${env.PUBLIC_BASE_URL}/media/${m.sha256}.${m.ext}`,
-      now: () => new Date(),
-      sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
-    });
+    const outcomes = await publishDue(publisherDeps(env, store));
     if (outcomes.length > 0) log("info", "publish_run", { outcomes });
   },
 } satisfies ExportedHandler<Env>;

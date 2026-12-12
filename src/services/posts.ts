@@ -1,7 +1,7 @@
 /**
  * Post lifecycle use-cases (transport-agnostic, unit-testable):
  *   agent  : ingestBatch, editPost (DRAFT only)
- *   human  : editPost (any pre-publish state; voids approval), approvePost, revokePost, reopenPost
+ *   human  : editPost (any pre-publish state; voids approval), approvePost, revokePost, reopenPost, publishNowPost
  * Separation of duties is enforced here, not in the UI.
  */
 import { canonicalPostHash, sha256Hex, type MediaRef, type Segment } from "../core/hash";
@@ -11,6 +11,7 @@ import { isOnSlot, slotToUtcIso } from "../core/schedule";
 import { normalizeNewlines } from "../core/text";
 import type { Principal } from "../lib/auth";
 import type { BrandRow, PostRow, Store } from "../store";
+import { dailyCapStatus, publishOne, type PublishOutcome, type PublisherDeps } from "./publisher";
 
 export class HttpError extends Error {
   constructor(
@@ -416,6 +417,70 @@ export async function reopenPost(deps: PostDeps, principal: Principal, id: strin
   if (!(await deps.store.reopen(id, at))) throw new HttpError(409, "NOT_REOPENABLE", `post is ${post.status}`);
   await deps.store.audit({ brand_id: post.brand_id, post_id: id, actor: principal.email, action: "post.reopened", content_sha256: post.content_sha256, at });
   return mustGet(deps.store, id);
+}
+
+export interface PublishNowResult {
+  outcome: PublishOutcome;
+  post: PostRow;
+}
+
+/**
+ * Human "publish now": skip the scheduled slot and release immediately through the SAME
+ * pipeline the cron uses (`publishOne`: integrity, policy drift, daily cap, token, read-back).
+ *  - APPROVED: `content_sha256` must equal the approved hash.
+ *  - DRAFT   : zero P0 findings required; approval and publish are bound to the submitted hash
+ *              (audited as `post.approved` + `post.publish_now`).
+ * Anything else is a 409. Only the slot is moved; the atomic APPROVED -> PUBLISHING claim still
+ * decides who publishes, so a cron run racing this request cannot double-publish.
+ */
+export async function publishNowPost(deps: PostDeps, publisher: PublisherDeps, principal: Principal, id: string, body: unknown): Promise<PublishNowResult> {
+  if (principal.kind !== "human") throw new HttpError(403, "HUMAN_ONLY", "only a human approver can publish now");
+  const sha = (body as { content_sha256?: unknown } | null)?.content_sha256;
+  if (typeof sha !== "string" || !SHA_RE.test(sha)) throw new HttpError(400, "BAD_HASH", "content_sha256 required");
+
+  const post = await mustGet(deps.store, id);
+  if (post.status !== "DRAFT" && post.status !== "APPROVED") {
+    throw new HttpError(409, "NOT_PUBLISHABLE", `post is ${post.status}; only DRAFT or APPROVED posts can be published now`);
+  }
+  if (post.content_sha256 !== sha || (post.status === "APPROVED" && post.approved_sha256 !== sha)) {
+    throw new HttpError(409, "STALE_VIEW", "content changed since you loaded it; reload and review again");
+  }
+
+  const brand = await deps.store.getBrand(post.brand_id);
+  if (!brand) throw new HttpError(404, "BRAND_NOT_FOUND", `brand ${post.brand_id} not registered`);
+  if (brand.policy_acked_at === null) throw new HttpError(409, "POLICY_UNACKED", "acknowledge the brand policy before publishing");
+  if (post.status === "DRAFT") {
+    const policy = parseBrandPolicy(JSON.parse(brand.policy_json));
+    const lint = lintSegments(JSON.parse(post.segments_json) as Segment[], policy, { isMadeWithAi: post.is_made_with_ai === 1 });
+    if (hasBlocking(lint)) throw new HttpError(422, "LINT_BLOCKING", "P0 lint findings must be fixed first", lint);
+  }
+
+  // Pre-flight without side effects: refuse early rather than burn the approval on a gate that is
+  // already known to fail. The publisher re-checks both authoritatively after claiming.
+  if (!brand.threads_user_id || !brand.token_ciphertext) throw new HttpError(409, "NOT_CONNECTED", "brand is not connected to Threads");
+  const cap = await dailyCapStatus(deps.store, brand, deps.now());
+  if (cap.reached) throw new HttpError(409, "DAILY_CAP", `brand already at ${cap.cap} posts for ${cap.localDay}`);
+
+  const at = deps.now().toISOString();
+  const viaDraft = post.status === "DRAFT";
+  if (!(await deps.store.expedite(id, sha, viaDraft ? principal.email : null, at))) {
+    throw new HttpError(409, "STALE_VIEW", "post changed concurrently; reload and review again");
+  }
+  if (viaDraft) {
+    await deps.store.audit({ brand_id: post.brand_id, post_id: id, actor: principal.email, action: "post.approved", content_sha256: sha, detail: { via: "publish_now" }, at });
+  }
+  await deps.store.audit({
+    brand_id: post.brand_id,
+    post_id: id,
+    actor: principal.email,
+    action: "post.publish_now",
+    content_sha256: sha,
+    detail: { from_status: post.status, schedule_from: post.scheduled_at, schedule_to: at },
+    at,
+  });
+
+  const outcome = await publishOne(publisher, await mustGet(deps.store, id));
+  return { outcome, post: await mustGet(deps.store, id) };
 }
 
 /** Public JSON shape (parsed fields; never includes tokens). */

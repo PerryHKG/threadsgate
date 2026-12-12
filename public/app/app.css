@@ -186,8 +186,9 @@ textarea.seg:read-only { background: #f3f2ee; color: var(--muted); }
 .lintrow { display: flex; gap: 8px; align-items: baseline; font-size: 13px; }
 .lintok { color: var(--ok); font-size: 13px; }
 .decision { border-top: 1px solid var(--line); padding: 12px 0 4px; position: sticky; bottom: 0; background: var(--panel); z-index: 2; display: flex; flex-direction: column; gap: 8px; }
-.decision .row { display: flex; gap: 8px; justify-content: flex-end; }
-.decision .row button { min-height: 44px; }
+.decision .row { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+.decision .row button { min-height: 44px; min-width: 44px; }
+button.publishnow:not(:disabled) { border-color: var(--ink); font-weight: 600; }
 .decision a { color: var(--accent); }
 .sha { background: #f3f2ee; padding: 1px 6px; border-radius: 4px; }
 .audit summary { cursor: pointer; color: var(--muted); min-height: 36px; display: flex; align-items: center; }

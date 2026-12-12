@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { encryptSecret } from "../src/lib/crypto";
 import type { Principal } from "../src/lib/auth";
-import { ackPolicy, approvePost, editPost, HttpError, ingestBatch, rejectPolicy, reopenPost, revokePost, upsertPolicy, type PostDeps } from "../src/services/posts";
+import { ackPolicy, approvePost, editPost, HttpError, ingestBatch, publishNowPost, rejectPolicy, reopenPost, revokePost, upsertPolicy, type PostDeps } from "../src/services/posts";
 import { publishDue, type PublisherDeps } from "../src/services/publisher";
 import { tokenDecryptor } from "../src/services/accounts";
 import { ACME_POLICY, FakeThreads } from "./fixtures";
@@ -301,6 +301,133 @@ describe("publisher", () => {
     const p = (await store.getPost(id))!;
     expect(p.status).toBe("FAILED");
     expect(p.last_error).toContain("STUCK_PUBLISHING");
+    expect(threads.calls).toHaveLength(0);
+  });
+});
+
+describe("publish now (human-only, same pipeline as the scheduler)", () => {
+  let store: MemoryStore;
+  let threads: FakeThreads;
+  let deps: PublisherDeps;
+
+  beforeEach(async () => {
+    clock = new Date("2026-12-05T14:00:00.000Z");
+    store = new MemoryStore();
+    threads = new FakeThreads();
+    deps = {
+      store,
+      threads,
+      decryptToken: tokenDecryptor(KEY),
+      mediaUrl: (m) => `https://tg.example/media/${m.sha256}.${m.ext}`,
+      now,
+      sleep: async (ms) => {
+        clock = new Date(clock.getTime() + ms);
+      },
+    };
+  });
+
+  const pub = (principal: Principal, id: string, sha: unknown) => publishNowPost(postDeps(store), deps, principal, id, { content_sha256: sha });
+  const actions = (id: string) => store.auditLog.filter((a) => a.post_id === id).map((a) => a.action);
+
+  it("publishes an APPROVED post immediately and records the human actor", async () => {
+    const r = await seed(store);
+    await connect(store);
+    await approvePost(postDeps(store), HUMAN, r.post_id, { content_sha256: r.content_sha256 });
+    const { outcome, post } = await pub(HUMAN, r.post_id, r.content_sha256);
+    expect(outcome).toMatchObject({ post_id: r.post_id, result: "PUBLISHED" });
+    expect(post.status).toBe("PUBLISHED");
+    expect(post.scheduled_at).toBe(clock.toISOString());
+    expect(threads.creates().map((c) => c.text)).toEqual([ONE_F, TWO_F]);
+    const evt = store.auditLog.find((a) => a.action === "post.publish_now")!;
+    expect(evt).toMatchObject({ actor: "approver@example.com", content_sha256: r.content_sha256 });
+    expect(evt.detail).toMatchObject({ from_status: "APPROVED", schedule_from: "2026-12-07T00:30:00.000Z" });
+    expect(actions(r.post_id)).toEqual(expect.arrayContaining(["post.publish_now", "publish.claimed", "publish.done"]));
+  });
+
+  it("refuses a hash that differs from the approved hash", async () => {
+    const r = await seed(store);
+    await connect(store);
+    await approvePost(postDeps(store), HUMAN, r.post_id, { content_sha256: r.content_sha256 });
+    await expectHttp(pub(HUMAN, r.post_id, "0".repeat(64)), 409, "STALE_VIEW");
+    await expectHttp(pub(HUMAN, r.post_id, "not-a-hash"), 400, "BAD_HASH");
+    expect((await store.getPost(r.post_id))!.status).toBe("APPROVED");
+    expect(threads.calls).toHaveLength(0);
+  });
+
+  it("agent credential can never publish now", async () => {
+    const r = await seed(store);
+    await connect(store);
+    await approvePost(postDeps(store), HUMAN, r.post_id, { content_sha256: r.content_sha256 });
+    await expectHttp(pub(AGENT, r.post_id, r.content_sha256), 403, "HUMAN_ONLY");
+    expect(threads.calls).toHaveLength(0);
+  });
+
+  it("a DRAFT with P0 lint findings is refused and stays DRAFT", async () => {
+    const r = await seed(store, [ONE_F, "連結：[待填入自有品牌網域，如 acme.example.com]"]);
+    await connect(store);
+    await expectHttp(pub(HUMAN, r.post_id, r.content_sha256), 422, "LINT_BLOCKING");
+    expect((await store.getPost(r.post_id))!).toMatchObject({ status: "DRAFT", approved_sha256: null });
+    expect(threads.calls).toHaveLength(0);
+  });
+
+  it("a clean DRAFT is approved and published atomically, bound to the submitted hash", async () => {
+    const r = await seed(store);
+    await connect(store);
+    const { outcome, post } = await pub(HUMAN, r.post_id, r.content_sha256);
+    expect(outcome.result).toBe("PUBLISHED");
+    expect(post).toMatchObject({ status: "PUBLISHED", approved_sha256: r.content_sha256, approved_by: "approver@example.com" });
+    const a = actions(r.post_id);
+    expect(a.indexOf("post.approved")).toBeGreaterThan(-1);
+    expect(a.indexOf("post.approved")).toBeLessThan(a.indexOf("post.publish_now"));
+    expect(store.auditLog.find((x) => x.action === "post.approved" && x.post_id === r.post_id)!.detail).toMatchObject({ via: "publish_now" });
+  });
+
+  it("anything other than DRAFT/APPROVED is a 409 (already PUBLISHED, REVOKED)", async () => {
+    const r = await seed(store);
+    await connect(store);
+    await pub(HUMAN, r.post_id, r.content_sha256);
+    await expectHttp(pub(HUMAN, r.post_id, r.content_sha256), 409, "NOT_PUBLISHABLE");
+
+    const r2 = await seed(store, [ONE_F], "12:30");
+    await revokePost(postDeps(store), HUMAN, r2.post_id);
+    await expectHttp(pub(HUMAN, r2.post_id, r2.content_sha256), 409, "NOT_PUBLISHABLE");
+    expect(threads.creates()).toHaveLength(2);
+  });
+
+  it("refuses without side effects when the brand is not connected", async () => {
+    const r = await seed(store);
+    await expectHttp(pub(HUMAN, r.post_id, r.content_sha256), 409, "NOT_CONNECTED");
+    expect((await store.getPost(r.post_id))!).toMatchObject({ status: "DRAFT", scheduled_at: "2026-12-07T00:30:00.000Z" });
+  });
+
+  it("the scheduler never re-publishes a post released via publish now", async () => {
+    const r = await seed(store);
+    await connect(store);
+    await approvePost(postDeps(store), HUMAN, r.post_id, { content_sha256: r.content_sha256 });
+    await pub(HUMAN, r.post_id, r.content_sha256);
+    const callsAfter = threads.calls.length;
+    clock = new Date("2026-12-07T00:31:00.000Z"); // original slot passes
+    expect(await publishDue(deps)).toEqual([]);
+    clock = new Date(clock.getTime() + 60 * 60_000);
+    expect(await publishDue(deps)).toEqual([]);
+    expect(threads.calls).toHaveLength(callsAfter);
+    expect(threads.creates().filter((c) => c.text === ONE_F)).toHaveLength(1);
+  });
+
+  it("if the scheduler claimed the row first, publish now reports SKIPPED and does not post again", async () => {
+    const r = await seed(store);
+    await connect(store);
+    await approvePost(postDeps(store), HUMAN, r.post_id, { content_sha256: r.content_sha256 });
+    // Simulate the cron winning the APPROVED -> PUBLISHING claim between expedite and claim.
+    const realExpedite = store.expedite.bind(store);
+    store.expedite = async (...args) => {
+      const ok = await realExpedite(...args);
+      await store.claim(r.post_id, clock.toISOString());
+      return ok;
+    };
+    const { outcome, post } = await pub(HUMAN, r.post_id, r.content_sha256);
+    expect(outcome).toMatchObject({ result: "SKIPPED" });
+    expect(post.status).toBe("PUBLISHING");
     expect(threads.calls).toHaveLength(0);
   });
 });

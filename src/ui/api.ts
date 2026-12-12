@@ -76,6 +76,11 @@ export interface UploadedMedia {
   created: boolean;
 }
 
+export interface PublishNowResult {
+  outcome: { post_id: string; result: "PUBLISHED" | "RECONCILE_MISMATCH" | "FAILED" | "RETRY" | "SKIPPED"; reason?: string };
+  post: Post;
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -96,6 +101,8 @@ export interface Api {
   approve(id: string, sha: string): Promise<Post>;
   revoke(id: string): Promise<Post>;
   reopen(id: string): Promise<Post>;
+  /** Human-only: release now through the same publisher gates as the schedule. */
+  publishNow(id: string, sha: string): Promise<PublishNowResult>;
   audit(id: string): Promise<AuditItem[]>;
   ackPolicy(brandId: string, policySha: string): Promise<void>;
   rejectPolicy(brandId: string, policySha: string): Promise<void>;
@@ -139,6 +146,9 @@ export class HttpApi implements Api {
   }
   reopen(id: string) {
     return this.call<Post>(`/api/human/posts/${encodeURIComponent(id)}/reopen`, { method: "POST", body: "{}" });
+  }
+  publishNow(id: string, sha: string) {
+    return this.call<PublishNowResult>(`/api/human/posts/${encodeURIComponent(id)}/publish-now`, { method: "POST", body: JSON.stringify({ content_sha256: sha }) });
   }
   audit(id: string) {
     return this.call<AuditItem[]>(`/api/human/posts/${encodeURIComponent(id)}/audit`);
@@ -361,6 +371,33 @@ export class DemoApi implements Api {
     p.status = "DRAFT";
     this.audit_(p, "post.reopened");
     return this.clone(p);
+  }
+  /** Offline simulation: same status/hash gates as the server, then a local "published" result (nothing leaves the browser). */
+  async publishNow(id: string, sha: string): Promise<PublishNowResult> {
+    const p = await this.get(id);
+    if (p.status !== "DRAFT" && p.status !== "APPROVED") {
+      throw new ApiError(409, "NOT_PUBLISHABLE", `post is ${p.status}; only DRAFT or APPROVED posts can be published now`);
+    }
+    if (p.content_sha256 !== sha || (p.status === "APPROVED" && p.approved_sha256 !== sha)) {
+      throw new ApiError(409, "STALE_VIEW", "content changed since you loaded it");
+    }
+    if (p.status === "DRAFT" && hasBlocking(p.lint)) throw new ApiError(422, "LINT_BLOCKING", "P0 lint findings must be fixed first");
+    const at = new Date().toISOString();
+    const from = p.status;
+    if (from === "DRAFT") {
+      p.approved_sha256 = sha;
+      p.approved_by = this.email;
+      p.approved_at = at;
+      this.audit_(p, "post.approved", { via: "publish_now" });
+    }
+    this.audit_(p, "post.publish_now", { from_status: from, schedule_from: p.scheduled_at, schedule_to: at });
+    p.scheduled_at = at;
+    p.status = "PUBLISHED";
+    p.attempt_count += 1;
+    p.published = p.segments.map((_, i) => ({ segment: i, media_id: `demo-${p.id}-${i}`, permalink: null, match: true }));
+    p.updated_at = at;
+    this.audit_(p, "publish.done", { simulated: true });
+    return { outcome: { post_id: p.id, result: "PUBLISHED" }, post: this.clone(p) };
   }
   async audit(id: string) {
     await this.ready;

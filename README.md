@@ -69,6 +69,8 @@ stateDiagram-v2
   APPROVED --> DRAFT: any edit or schedule change voids approval
   APPROVED --> REVOKED: human revokes
   APPROVED --> PUBLISHING: cron claims (compare-and-set)
+  APPROVED --> APPROVED: human publish now (slot moved to now, same claim)
+  DRAFT --> APPROVED: human publish now (clean lint, hash-bound approval)
   PUBLISHING --> APPROVED: transient 5xx/429, resumable retry
   PUBLISHING --> PUBLISHED: all segments read back byte-identical
   PUBLISHING --> RECONCILE_MISMATCH: live Threads text differs from approved bytes
@@ -102,12 +104,13 @@ sequenceDiagram
 
 | Control | Enforcement |
 | :--- | :--- |
-| **Maker-Checker route isolation** — agent key cannot approve, revoke, reopen, promote policies, or connect OAuth | [`src/services/posts.ts`](src/services/posts.ts), [`src/index.ts`](src/index.ts) |
+| **Maker-Checker route isolation** — agent key cannot approve, revoke, reopen, publish now, promote policies, or connect OAuth | [`src/services/posts.ts`](src/services/posts.ts), [`src/index.ts`](src/index.ts) |
 | **Hash-locked approval (`content_sha256`)** — stale views return `409 STALE_VIEW`; any later edit voids `APPROVED` back to `DRAFT` | Conditional `UPDATE` in [`src/store.ts`](src/store.ts) |
 | **Rulebook immutability** — agent policy updates land in `pending_policy` until a human accepts the hash-bound diff | `upsertPolicy` / `ackPolicy` in [`src/services/posts.ts`](src/services/posts.ts) |
 | **Release-time integrity & policy-drift re-check** — publisher recomputes SHA-256 and re-lints against active policy before release | [`src/services/publisher.ts`](src/services/publisher.ts) |
 | **Resumable multi-segment chains & double-post guard** — per-segment progress is persisted; rows stuck in `PUBLISHING` fail closed | [`src/services/publisher.ts`](src/services/publisher.ts) |
 | **Stale-slot circuit breaker & local-day cap** — slots `> 2h` late never auto-fire; daily cap enforced in brand's IANA timezone | [`src/services/publisher.ts`](src/services/publisher.ts) |
+| **Human-only "Publish now"** — hash-bound, skips only the wait: runs the same `publishOne` gates, claim, and read-back as the cron, so the scheduler can never post the row twice | `publishNowPost` in [`src/services/posts.ts`](src/services/posts.ts), `publishOne` in [`src/services/publisher.ts`](src/services/publisher.ts) |
 | **Zero-metadata media gate** — rejects PNG/JPEG/WebP carrying EXIF, XMP, IPTC, ICC, or C2PA markers | [`src/core/media.ts`](src/core/media.ts), [`scripts/strip_exif.py`](scripts/strip_exif.py) |
 | **Encrypted credentials & signed OAuth state** — AES-GCM encrypted tokens at rest (`TOKEN_ENC_KEY`) with weekly auto-refresh; 10-min HMAC `state` | [`src/services/accounts.ts`](src/services/accounts.ts), [`src/lib/crypto.ts`](src/lib/crypto.ts) |
 | **100% parameterized SQL & DOM-only UI** — `.prepare().bind()` across all D1 queries; zero dynamic `innerHTML` | [`src/store.ts`](src/store.ts), [`src/ui/dom.ts`](src/ui/dom.ts) |
@@ -166,8 +169,10 @@ curl -fsSL -X POST "$THREADSGATE_URL/api/agent/batches" \
 | Zone | Authentication | Endpoints |
 | :--- | :--- | :--- |
 | **Agent (Maker)** | `Authorization: Bearer $AGENT_API_KEY` | `PUT /api/agent/brands`, `PUT /api/agent/media`, `POST /api/agent/batches`, `GET /api/agent/posts?brand=`, `GET` & `PATCH /api/agent/posts/:id` (`DRAFT` only) |
-| **Human (Checker)** | Cloudflare Access JWT + `APPROVER_EMAILS` | `GET /api/human/me`, `GET /api/human/brands/list`, `GET /api/human/brands?brand=`, `GET /api/human/posts?brand=`, `GET` & `PATCH /api/human/posts/:id`, `PUT /api/human/media`, `POST .../approve` `{content_sha256}`, `POST .../revoke`, `POST .../reopen`, `GET .../audit`, `POST /api/human/brands/:id/policy/ack`, `POST .../policy/reject`, `GET /oauth/start?brand=` |
+| **Human (Checker)** | Cloudflare Access JWT + `APPROVER_EMAILS` | `GET /api/human/me`, `GET /api/human/brands/list`, `GET /api/human/brands?brand=`, `GET /api/human/posts?brand=`, `GET` & `PATCH /api/human/posts/:id`, `PUT /api/human/media`, `POST .../approve` `{content_sha256}`, `POST .../revoke`, `POST .../reopen`, `POST .../publish-now` `{content_sha256}`, `GET .../audit`, `POST /api/human/brands/:id/policy/ack`, `POST .../policy/reject`, `GET /oauth/start?brand=` |
 | **Public** | None | `GET /media/:sha256.:ext` (`GET` & `HEAD`), `GET /demo/` (in-browser sandbox, zero server data), `GET /healthz` |
+
+`POST /api/human/posts/:id/publish-now` releases a post immediately instead of waiting for its slot. It accepts `APPROVED` posts whose approved hash equals `content_sha256`, or `DRAFT` posts with zero P0 findings (approved and published in one step, audited as `post.approved` + `post.publish_now`). Any other status returns `409 NOT_PUBLISHABLE`. The response is `{ outcome, post }`, where `outcome.result` is `PUBLISHED`, `RECONCILE_MISMATCH`, `FAILED`, `RETRY`, or `SKIPPED` (the scheduler claimed the row first).
 
 ---
 

@@ -146,6 +146,18 @@ export class MemoryStore implements Store {
     Object.assign(p, { status: "DRAFT", approved_sha256: null, approved_by: null, approved_at: null, updated_at: at });
     return true;
   }
+  async expedite(id: string, sha: string, approver: string | null, at: string) {
+    const p = this.posts.get(id);
+    if (!p) return false;
+    if (approver) {
+      if (p.status !== "DRAFT" || p.content_sha256 !== sha) return false;
+      Object.assign(p, { status: "APPROVED", approved_sha256: p.content_sha256, approved_by: approver, approved_at: at, scheduled_at: at, updated_at: at });
+      return true;
+    }
+    if (p.status !== "APPROVED" || p.approved_sha256 !== sha || p.content_sha256 !== sha) return false;
+    Object.assign(p, { scheduled_at: at, updated_at: at });
+    return true;
+  }
   async listDue(now: string, limit: number) {
     return [...this.posts.values()]
       .filter((p) => p.status === "APPROVED" && p.scheduled_at <= now)

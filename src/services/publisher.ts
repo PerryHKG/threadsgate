@@ -81,7 +81,26 @@ async function recoverStuck(deps: PublisherDeps, now: Date): Promise<void> {
   }
 }
 
-async function publishOne(deps: PublisherDeps, post: PostRow): Promise<PublishOutcome> {
+/** Daily cap in the brand's local day (shared by the publisher gate and the publish-now pre-flight). */
+export async function dailyCapStatus(
+  store: Store,
+  brand: BrandRow,
+  now: Date,
+): Promise<{ reached: boolean; localDay: string; cap: number }> {
+  const policy = parseBrandPolicy(JSON.parse(brand.policy_json));
+  const localDay = utcToLocal(now.toISOString(), policy.timezone).date;
+  const dayStart = slotToUtcIso(localDay, "00:00", policy.timezone);
+  const reached = (await store.countPublishedSince(brand.id, dayStart)) >= policy.max_posts_per_day;
+  return { reached, localDay, cap: policy.max_posts_per_day };
+}
+
+/**
+ * Single-post release pipeline. Used by the cron (`publishDue`) and by the human
+ * "publish now" action, so both paths run the exact same gates, claim and reconciliation.
+ * The row must be APPROVED; the atomic `claim` (APPROVED -> PUBLISHING) guarantees that
+ * concurrent callers cannot both publish it (the loser returns SKIPPED).
+ */
+export async function publishOne(deps: PublisherDeps, post: PostRow): Promise<PublishOutcome> {
   const { store } = deps;
   const ts = () => deps.now().toISOString();
   const audit = (action: string, detail?: Record<string, unknown>) =>
@@ -103,10 +122,9 @@ async function publishOne(deps: PublisherDeps, post: PostRow): Promise<PublishOu
   }
 
   const policy = parseBrandPolicy(JSON.parse(brand.policy_json));
-  const localDay = utcToLocal(now.toISOString(), policy.timezone).date;
-  const dayStart = slotToUtcIso(localDay, "00:00", policy.timezone);
-  if ((await store.countPublishedSince(brand.id, dayStart)) >= policy.max_posts_per_day) {
-    return failUnclaimed(deps, post, "DAILY_CAP", `brand already at ${policy.max_posts_per_day} posts for ${localDay}`);
+  const cap = await dailyCapStatus(store, brand, now);
+  if (cap.reached) {
+    return failUnclaimed(deps, post, "DAILY_CAP", `brand already at ${cap.cap} posts for ${cap.localDay}`);
   }
 
   if (!(await store.claim(post.id, ts()))) {

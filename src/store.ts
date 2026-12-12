@@ -39,6 +39,8 @@ export interface PostRow {
   id: string;
   brand_id: string;
   batch_id: string | null;
+  candidate_group: string | null;
+  reviewer_note: string | null;
   scheduled_at: string;
   status: PostStatus;
   segments_json: string;
@@ -74,6 +76,7 @@ export interface ContentUpdate {
   lint_json: string;
   is_made_with_ai: number;
   topic_tag: string | null;
+  reviewer_note: string | null;
   scheduled_at: string;
   policy_sha256: string;
   updated_at: string;
@@ -120,6 +123,8 @@ export interface Store {
   /** Lock approval iff current hash equals `sha` and status is DRAFT. */
   approve(id: string, sha: string, by: string, at: string): Promise<boolean>;
   revoke(id: string, at: string): Promise<boolean>;
+  /** Revoke all remaining DRAFT siblings in the same (brand_id, candidate_group) when one option is picked. */
+  revokeCandidateSiblings(brandId: string, candidateGroup: string, chosenId: string, at: string): Promise<PostRow[]>;
   /** FAILED/REVOKED -> DRAFT with content unchanged; a fresh approval is required. */
   reopen(id: string, at: string): Promise<boolean>;
   /**
@@ -271,15 +276,15 @@ export class D1Store implements Store {
   async insertPost(p: PostRow): Promise<void> {
     await this.db
       .prepare(
-        `INSERT INTO posts (id, brand_id, batch_id, scheduled_at, status, segments_json, is_made_with_ai, topic_tag,
-           content_sha256, approved_sha256, approved_by, approved_at, lint_json, policy_sha256, attempt_count,
-           last_error, published_json, created_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO posts (id, brand_id, batch_id, candidate_group, reviewer_note, scheduled_at, status, segments_json,
+           is_made_with_ai, topic_tag, content_sha256, approved_sha256, approved_by, approved_at, lint_json, policy_sha256,
+           attempt_count, last_error, published_json, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
-        p.id, p.brand_id, p.batch_id, p.scheduled_at, p.status, p.segments_json, p.is_made_with_ai, p.topic_tag,
-        p.content_sha256, p.approved_sha256, p.approved_by, p.approved_at, p.lint_json, p.policy_sha256, p.attempt_count,
-        p.last_error, p.published_json, p.created_by, p.created_at, p.updated_at,
+        p.id, p.brand_id, p.batch_id, p.candidate_group, p.reviewer_note, p.scheduled_at, p.status, p.segments_json,
+        p.is_made_with_ai, p.topic_tag, p.content_sha256, p.approved_sha256, p.approved_by, p.approved_at, p.lint_json,
+        p.policy_sha256, p.attempt_count, p.last_error, p.published_json, p.created_by, p.created_at, p.updated_at,
       )
       .run();
   }
@@ -290,7 +295,7 @@ export class D1Store implements Store {
 
   async listPosts(brandId: string, fromIso: string, toIso: string): Promise<PostRow[]> {
     const r = await this.db
-      .prepare("SELECT * FROM posts WHERE brand_id = ? AND scheduled_at >= ? AND scheduled_at < ? ORDER BY scheduled_at ASC")
+      .prepare("SELECT * FROM posts WHERE brand_id = ? AND scheduled_at >= ? AND scheduled_at < ? ORDER BY scheduled_at ASC, created_at ASC, id ASC")
       .bind(brandId, fromIso, toIso)
       .all<PostRow>();
     return r.results;
@@ -300,11 +305,11 @@ export class D1Store implements Store {
     const r = await this.db
       .prepare(
         `UPDATE posts SET segments_json = ?, content_sha256 = ?, lint_json = ?, is_made_with_ai = ?, topic_tag = ?,
-           scheduled_at = ?, policy_sha256 = ?, status = 'DRAFT', approved_sha256 = NULL, approved_by = NULL,
+           reviewer_note = ?, scheduled_at = ?, policy_sha256 = ?, status = 'DRAFT', approved_sha256 = NULL, approved_by = NULL,
            approved_at = NULL, updated_at = ?
          WHERE id = ? AND status IN ('DRAFT','APPROVED','REVOKED','FAILED')`,
       )
-      .bind(u.segments_json, u.content_sha256, u.lint_json, u.is_made_with_ai, u.topic_tag, u.scheduled_at, u.policy_sha256, u.updated_at, id)
+      .bind(u.segments_json, u.content_sha256, u.lint_json, u.is_made_with_ai, u.topic_tag, u.reviewer_note, u.scheduled_at, u.policy_sha256, u.updated_at, id)
       .run();
     return r.meta.changes === 1;
   }
@@ -329,6 +334,27 @@ export class D1Store implements Store {
       .bind(at, id)
       .run();
     return r.meta.changes === 1;
+  }
+
+  async revokeCandidateSiblings(brandId: string, candidateGroup: string, chosenId: string, at: string): Promise<PostRow[]> {
+    const r = await this.db
+      .prepare("SELECT * FROM posts WHERE brand_id = ? AND candidate_group = ? AND id != ? AND status = 'DRAFT' ORDER BY id ASC")
+      .bind(brandId, candidateGroup, chosenId)
+      .all<PostRow>();
+    const revoked: PostRow[] = [];
+    for (const sib of r.results) {
+      const upd = await this.db
+        .prepare(
+          `UPDATE posts SET status = 'REVOKED', approved_sha256 = NULL, approved_by = NULL, approved_at = NULL, updated_at = ?
+           WHERE id = ? AND status = 'DRAFT'`,
+        )
+        .bind(at, sib.id)
+        .run();
+      if (upd.meta.changes === 1) {
+        revoked.push({ ...sib, status: "REVOKED", approved_sha256: null, approved_by: null, approved_at: null, updated_at: at });
+      }
+    }
+    return revoked;
   }
 
   async reopen(id: string, at: string): Promise<boolean> {

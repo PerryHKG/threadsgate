@@ -257,12 +257,40 @@ async function refreshBrands(): Promise<void> {
   }
 }
 
+const STALE_DRAFT_GRACE_MS = 2 * 3600_000;
+
+function siblingsOf(p: Post): Post[] {
+  if (!p.candidate_group) return [p];
+  return state.posts.filter((x) => x.candidate_group === p.candidate_group);
+}
+
+function optionLetter(idx: number): string {
+  return String.fromCharCode(65 + (idx % 26));
+}
+
+function isStaleDraft(p: Post): boolean {
+  return p.status === "DRAFT" && Date.parse(p.scheduled_at) + STALE_DRAFT_GRACE_MS < Date.now();
+}
+
+function isAutoCollapsed(p: Post): boolean {
+  if (isStaleDraft(p)) return true;
+  if (p.status === "REVOKED" && p.candidate_group) {
+    const group = siblingsOf(p);
+    if (group.some((x) => x.status === "APPROVED" || x.status === "PUBLISHED" || x.status === "PUBLISHING")) return true;
+  }
+  return false;
+}
+
 async function loadWeek(): Promise<void> {
   if (!state.brand) return;
   const { from, to } = weekRange(state.weekStart, tz());
   state.posts = await state.api.posts(state.brand.id, from, to);
   if (!state.posts.some((p) => p.id === state.selectedId)) {
-    state.selectedId = state.posts[0]?.id ?? null;
+    const preferred =
+      state.posts.find((p) => !isAutoCollapsed(p) && p.status === "DRAFT") ??
+      state.posts.find((p) => !isAutoCollapsed(p)) ??
+      state.posts[0];
+    state.selectedId = preferred?.id ?? null;
   }
   await selectPost(state.selectedId);
 }
@@ -306,7 +334,7 @@ async function selectPost(id: string | null): Promise<void> {
 }
 
 function replacePost(p: Post): void {
-  state.posts = state.posts.map((x) => (x.id === p.id ? p : x)).sort((a, b) => a.scheduled_at.localeCompare(b.scheduled_at));
+  state.posts = state.posts.map((x) => (x.id === p.id ? p : x)).sort((a, b) => a.scheduled_at.localeCompare(b.scheduled_at) || a.id.localeCompare(b.id));
 }
 
 async function save(): Promise<void> {
@@ -347,12 +375,22 @@ async function save(): Promise<void> {
 async function approve(): Promise<void> {
   const p = selected();
   if (!p || isDirty()) return;
+  const openSiblings = p.candidate_group ? siblingsOf(p).filter((x) => x.id !== p.id && x.status === "DRAFT").length : 0;
   await run("Approve", async () => {
     const updated = await state.api.approve(p.id, p.content_sha256);
-    replacePost(updated);
-    await selectPost(updated.id);
+    state.selectedId = updated.id;
+    if (p.candidate_group) {
+      await loadWeek();
+    } else {
+      replacePost(updated);
+      await selectPost(updated.id);
+    }
     await refreshBrands();
-    toast(`Approved ${p.content_sha256.slice(0, 8)} — will publish at ${localParts(p.scheduled_at).time}`);
+    toast(
+      openSiblings > 0
+        ? `Approved ${p.content_sha256.slice(0, 8)} for ${localParts(p.scheduled_at).time} — ${openSiblings} other option(s) auto-dismissed`
+        : `Approved ${p.content_sha256.slice(0, 8)} — will publish at ${localParts(p.scheduled_at).time}`,
+    );
   });
 }
 
@@ -694,44 +732,96 @@ function counts(lint: LintFinding[]): { p0: number; p1: number } {
   return { p0: lint.filter((f) => f.severity === "P0").length, p1: lint.filter((f) => f.severity === "P1").length };
 }
 
+function renderQueueItem(p: Post, badge?: string): HTMLElement {
+  const c = counts(p.lint);
+  const firstLine = (p.segments[0]?.text ?? "").split("\n").find((l) => l.trim()) ?? "(empty)";
+  return h(
+    "button",
+    {
+      class: `qitem ${p.id === state.selectedId ? "active" : ""}`,
+      onclick: () => {
+        if (p.id === state.selectedId || !confirmDiscard()) return;
+        void run("Open post", () => selectPost(p.id));
+      },
+    },
+    badge ? h("span", { class: "qtime" }, h("span", { class: "candopt-badge" }, badge)) : h("span", { class: "qtime" }, localParts(p.scheduled_at).time),
+    h("span", { class: "qtext" }, firstLine),
+    h(
+      "span",
+      { class: "qmeta" },
+      h("span", { class: `pill s-${p.status.toLowerCase()}` }, STATUS_LABEL[p.status] ?? p.status),
+      isStaleDraft(p) && h("span", { class: "pill" }, "past slot"),
+      c.p0 > 0 && h("span", { class: "pill p0" }, `P0 ×${c.p0}`),
+      c.p1 > 0 && h("span", { class: "pill p1" }, `P1 ×${c.p1}`),
+      p.segments.length > 1 && h("span", { class: "muted small" }, `${p.segments.length} parts`),
+    ),
+  );
+}
+
 function renderQueue(): HTMLElement {
+  const activePosts = state.posts.filter((p) => !isAutoCollapsed(p));
+  const collapsedPosts = state.posts.filter((p) => isAutoCollapsed(p));
   const byDay = new Map<string, Post[]>();
-  for (const p of state.posts) {
+  for (const p of activePosts) {
     const d = localParts(p.scheduled_at).date;
     byDay.set(d, [...(byDay.get(d) ?? []), p]);
   }
-  const total = state.posts.length;
+  const total = activePosts.length;
   const approved = state.posts.filter((p) => p.status === "APPROVED" || p.status === "PUBLISHED").length;
-  const list = h("nav", { class: "queue", "aria-label": "Week queue" }, h("div", { class: "queuehead" }, h("strong", null, "This week"), h("span", { class: "muted" }, `${approved}/${total} approved`)));
-  if (total === 0) append(list, [h("p", { class: "empty" }, "No posts scheduled for this week.")]);
+  const list = h(
+    "nav",
+    { class: "queue", "aria-label": "Week queue" },
+    h("div", { class: "queuehead" }, h("strong", null, "This week"), h("span", { class: "muted" }, `${approved} approved · ${total} active`)),
+  );
+  if (state.posts.length === 0) append(list, [h("p", { class: "empty" }, "No posts scheduled for this week.")]);
+  else if (total === 0) append(list, [h("p", { class: "empty" }, "All posts this week are in past/dismissed drafts below.")]);
+
   for (const [day, posts] of byDay) {
     append(list, [h("div", { class: "day" }, dayLabel(day))]);
+    const renderedGroups = new Set<string>();
     for (const p of posts) {
-      const c = counts(p.lint);
-      const firstLine = (p.segments[0]?.text ?? "").split("\n").find((l) => l.trim()) ?? "(empty)";
-      append(list, [
-        h(
-          "button",
-          {
-            class: `qitem ${p.id === state.selectedId ? "active" : ""}`,
-            onclick: () => {
-              if (p.id === state.selectedId || !confirmDiscard()) return;
-              void run("Open post", () => selectPost(p.id));
-            },
-          },
-          h("span", { class: "qtime" }, localParts(p.scheduled_at).time),
-          h("span", { class: "qtext" }, firstLine),
+      const allGroup = p.candidate_group ? siblingsOf(p) : [p];
+      if (p.candidate_group && allGroup.length >= 2) {
+        if (renderedGroups.has(p.candidate_group)) continue;
+        renderedGroups.add(p.candidate_group);
+        const visibleInDay = posts.filter((x) => x.candidate_group === p.candidate_group);
+        const decided = allGroup.some((x) => x.status === "APPROVED" || x.status === "PUBLISHED" || x.status === "PUBLISHING");
+        append(list, [
           h(
-            "span",
-            { class: "qmeta" },
-            h("span", { class: `pill s-${p.status.toLowerCase()}` }, STATUS_LABEL[p.status] ?? p.status),
-            c.p0 > 0 && h("span", { class: "pill p0" }, `P0 ×${c.p0}`),
-            c.p1 > 0 && h("span", { class: "pill p1" }, `P1 ×${c.p1}`),
-            p.segments.length > 1 && h("span", { class: "muted small" }, `${p.segments.length} parts`),
+            "div",
+            { class: "candgroup", role: "group", "aria-label": `Pick 1 of ${allGroup.length}` },
+            h(
+              "div",
+              { class: "candgroup-head" },
+              h("span", null, `${localParts(p.scheduled_at).time} · Pick 1 of ${allGroup.length}`),
+              h("span", { class: `pill ${decided ? "s-approved" : "s-draft"}` }, decided ? "1 picked" : `${visibleInDay.length} options`),
+            ),
+            ...visibleInDay.map((item) => {
+              const idx = allGroup.findIndex((g) => g.id === item.id);
+              return renderQueueItem(item, optionLetter(idx >= 0 ? idx : 0));
+            }),
           ),
-        ),
-      ]);
+        ]);
+      } else {
+        append(list, [renderQueueItem(p)]);
+      }
     }
+  }
+
+  if (collapsedPosts.length > 0) {
+    const selectedInside = collapsedPosts.some((p) => p.id === state.selectedId);
+    append(list, [
+      h(
+        "details",
+        { class: "collapsedq", ...(selectedInside ? { open: true } : {}) },
+        h("summary", null, h("span", null, `Past / dismissed drafts (${collapsedPosts.length})`), h("span", { "aria-hidden": "true" }, "▾")),
+        ...collapsedPosts.map((p) => {
+          const allGroup = p.candidate_group ? siblingsOf(p) : [p];
+          const idx = p.candidate_group && allGroup.length >= 2 ? allGroup.findIndex((g) => g.id === p.id) : -1;
+          return renderQueueItem(p, idx >= 0 ? optionLetter(idx) : undefined);
+        }),
+      ),
+    ]);
   }
   return list;
 }
@@ -887,6 +977,51 @@ function renderLightbox(): HTMLElement | null {
   );
 }
 
+function renderCandidateSwitcher(p: Post): HTMLElement | null {
+  if (!p.candidate_group) return null;
+  const group = siblingsOf(p);
+  if (group.length < 2) return null;
+  const openCount = group.filter((x) => x.status === "DRAFT").length;
+  const winner = group.find((x) => x.status === "APPROVED" || x.status === "PUBLISHED" || x.status === "PUBLISHING");
+  return h(
+    "div",
+    { class: "candbar", role: "region", "aria-label": `Pick 1 of ${group.length} candidates` },
+    h(
+      "div",
+      { class: "candbar-head" },
+      h("strong", null, `Pick 1 of ${group.length} · ${localParts(p.scheduled_at).time}`),
+      h("span", { class: "muted" }, winner ? "Winner picked · siblings dismissed" : `${openCount} draft option(s)`),
+    ),
+    h(
+      "div",
+      { class: "candbar-grid" },
+      ...group.map((item, idx) => {
+        const active = item.id === p.id;
+        const firstLine = (item.segments[0]?.text ?? "").split("\n").find((l) => l.trim()) ?? "(empty)";
+        return h(
+          "button",
+          {
+            type: "button",
+            class: `candcard ${active ? "active" : ""}`,
+            "aria-pressed": active ? "true" : "false",
+            onclick: () => {
+              if (active || !confirmDiscard()) return;
+              void run(`Option ${optionLetter(idx)}`, () => selectPost(item.id));
+            },
+          },
+          h(
+            "span",
+            { class: "candcard-top" },
+            h("span", null, `Option ${optionLetter(idx)}`),
+            h("span", { class: `pill s-${item.status.toLowerCase()}` }, STATUS_LABEL[item.status] ?? item.status),
+          ),
+          h("span", { class: "candcard-snip muted" }, item.topic_tag ? `#${item.topic_tag} · ${firstLine}` : firstLine),
+        );
+      }),
+    ),
+  );
+}
+
 function renderPreview(): HTMLElement {
   const p = selected();
   const d = state.draft;
@@ -957,6 +1092,7 @@ function renderPreview(): HTMLElement {
   return h(
     "section",
     { class: "stage" },
+    renderCandidateSwitcher(p),
     phone,
     h("p", { class: "muted small center" }, "Tap any photo to inspect at full phone screen size. Exact text rendering is verified by post-publish read-back."),
   );
@@ -976,6 +1112,8 @@ function renderEditor(): HTMLElement {
   const previewIso = draftScheduledIso(d) ?? p.scheduled_at;
   const previewParts = localParts(previewIso);
   const inPast = Date.parse(previewIso) <= Date.now();
+  const group = p.candidate_group ? siblingsOf(p) : [p];
+  const groupIdx = group.length >= 2 ? group.findIndex((x) => x.id === p.id) : -1;
 
   // Header
   append(panel, [
@@ -983,6 +1121,7 @@ function renderEditor(): HTMLElement {
       "div",
       { class: "panelhead" },
       h("span", { class: `pill s-${p.status.toLowerCase()}` }, STATUS_LABEL[p.status] ?? p.status),
+      groupIdx >= 0 && h("span", { class: "pill s-draft" }, `Option ${optionLetter(groupIdx)} of ${group.length}`),
       h("strong", { id: "schedlabel" }, `${previewParts.weekday} ${previewParts.date} · ${previewParts.time}`),
       h("span", { class: "muted small" }, tz()),
       inPast && editable && h("span", { class: "pill p0" }, "Past time"),
@@ -1037,6 +1176,16 @@ function renderEditor(): HTMLElement {
               ),
             ),
           ),
+      ),
+    ]);
+  }
+  if (p.reviewer_note) {
+    append(panel, [
+      h(
+        "div",
+        { class: "revnote" },
+        h("div", { class: "revnote-head" }, "Reviewer brief · source & calculation check (not published)"),
+        h("div", { class: "revnote-body" }, p.reviewer_note),
       ),
     ]);
   }
@@ -1244,6 +1393,7 @@ function renderDecision(p: Post, dirty: boolean, liveLint: LintFinding[]): HTMLE
   }
   const sha = h("code", { class: "sha", title: p.content_sha256 }, `sha256 ${p.content_sha256.slice(0, 12)}…`);
   const connected = state.brand?.connected ?? false;
+  const openSibs = p.candidate_group ? siblingsOf(p).filter((x) => x.id !== p.id && x.status === "DRAFT").length : 0;
   const publishNowBtn = (extraBlock: boolean, why: string) =>
     h(
       "button",
@@ -1258,7 +1408,14 @@ function renderDecision(p: Post, dirty: boolean, liveLint: LintFinding[]): HTMLE
   switch (p.status) {
     case "DRAFT":
       append(bar, [
-        h("div", { class: "muted small" }, "You are approving exactly the bytes shown in the preview: ", sha),
+        h(
+          "div",
+          { class: "muted small" },
+          openSibs > 0
+            ? `Approving locks these exact bytes and auto-dismisses ${openSibs} other option(s): `
+            : "You are approving exactly the bytes shown in the preview: ",
+          sha,
+        ),
         h(
           "div",
           { class: "row" },
@@ -1272,7 +1429,7 @@ function renderDecision(p: Post, dirty: boolean, liveLint: LintFinding[]): HTMLE
               disabled: blocking || unacked || state.busy,
               title: unacked ? "Acknowledge the brand policy first" : blocking ? "Fix P0 findings first" : "",
             },
-            unacked ? "Acknowledge policy first" : blocking ? "Fix P0 to approve" : "Approve exactly this",
+            unacked ? "Acknowledge policy first" : blocking ? "Fix P0 to approve" : openSibs > 0 ? `Approve & dismiss other ${openSibs}` : "Approve exactly this",
           ),
         ),
       ]);

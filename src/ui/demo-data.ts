@@ -19,21 +19,70 @@ export const ACME_DEMO_POLICY: BrandPolicy = {
   require_ai_label: false,
 };
 
-const ACME_SAMPLES: { day: number; slot: string; status?: Status; segments: Segment[]; ai?: boolean; topic?: string }[] = [
+interface SamplePost {
+  day: number;
+  slot: string;
+  status?: Status;
+  segments: Segment[];
+  ai?: boolean;
+  topic?: string;
+  candidate_group?: string;
+  reviewer_note?: string;
+}
+
+const ACME_SAMPLES: SamplePost[] = [
   {
-    day: 0,
-    slot: "08:30",
-    topic: "FintechOps",
+    day: 6,
+    slot: "18:30",
+    topic: "TreasuryOps",
+    candidate_group: "radar-sun-1830",
+    reviewer_note:
+      "ThreadsRadar Option A (Data Anomaly) · Source: ECB SEPA Instant Mandate Q4 Clearing Bulletin (within 7d) · Model input: €250k B2B invoice, 48h T+2 float vs 10s SEPA Instant.",
     segments: [
       {
-        text: "Most cross-border B2B invoices lose 1.4%–2.2% before they ever hit your ERP.\n\nThree silent leaks we see in Series A treasury audits:\n\n1️⃣ Auto-converting USD payouts into GBP on weekend spreads\n2️⃣ Unhedged 45-day supplier terms\n3️⃣ Double correspondent wire fees\n\nSwipe the breakdown →",
-        media: [
-          { sha256: "a".repeat(64), ext: "png", alt_text: "01 · Weekend FX Spread Leak (142 bps)" },
-          { sha256: "b".repeat(64), ext: "png", alt_text: "02 · Correspondent Wire Hop Anatomy" },
-          { sha256: "c".repeat(64), ext: "png", alt_text: "03 · Pre-Release Treasury Checklist" },
-        ],
+        text: "European banks now clear SEPA Instant wires in under 10 seconds, yet 61% of B2B SaaS treasuries still leave EUR receivables sitting in 48-hour T+2 correspondent queues.\n\nOn €2.4M/month of invoices, two days of trapped float plus a 135 bps weekend buffer costs €38,800/year.",
+        media: [{ sha256: "a".repeat(64), ext: "png", alt_text: "Option A · 10s SEPA Instant vs 48h Float Cost" }],
       },
-      { text: "10-point treasury FX audit worksheet: https://acmepay.example.com/fx-audit", media: [] },
+      {
+        text: "Run your EUR settlement float delta: https://acmepay.example.com/fx-audit?utm_source=threads&utm_campaign=threadsradar&utm_content=sun-1830-a",
+        media: [],
+      },
+    ],
+  },
+  {
+    day: 6,
+    slot: "18:30",
+    topic: "FintechOps",
+    candidate_group: "radar-sun-1830",
+    reviewer_note:
+      "ThreadsRadar Option B (Contrarian Fee Breakdown) · Source: UK Payment Systems Regulator Cross-Border Interchange Note (within 7d) · Model input: £180k supplier run across 3 correspondent hops.",
+    segments: [
+      {
+        text: "Why cutting wire fees to £0 rarely lowers a finance team's cross-border bill.\n\nAcross 420 GBP/USD mid-market payouts audited this quarter, zero-fee contracts hid a median 142 bps FX markup — 3.4x the cost of an explicit SWIFT fee at mid-market.",
+        media: [{ sha256: "b".repeat(64), ext: "png", alt_text: "Option B · 142 bps Hidden Spread vs Explicit Wire Fee" }],
+      },
+      {
+        text: "Compare your last settlement slip against live mid-market: https://acmepay.example.com/spread-check?utm_source=threads&utm_campaign=threadsradar&utm_content=sun-1830-b",
+        media: [],
+      },
+    ],
+  },
+  {
+    day: 6,
+    slot: "18:30",
+    topic: "PaymentControls",
+    candidate_group: "radar-sun-1830",
+    reviewer_note:
+      "ThreadsRadar Option C (Checklist Hook) · Source: Q4 SaaS Controller Close Survey (within 7d) · Model input: 180 finance teams comparing dual-control hash sign-off vs spreadsheet cutoffs.",
+    segments: [
+      {
+        text: "Three pre-close checks before approving Friday's multi-currency supplier batch:\n\n1. Lock FX rate timestamps inside weekday liquidity hours\n2. Strip duplicate SHA/BEN intermediary charges\n3. Bind payout batch approval to an immutable payload hash",
+        media: [{ sha256: "c".repeat(64), ext: "png", alt_text: "Option C · Pre-Close Multi-Currency Treasury Gate" }],
+      },
+      {
+        text: "10-point treasury FX audit worksheet: https://acmepay.example.com/fx-audit?utm_source=threads&utm_campaign=threadsradar&utm_content=sun-1830-c",
+        media: [],
+      },
     ],
   },
   {
@@ -96,9 +145,9 @@ export const ATELIER_DEMO_POLICY: BrandPolicy = {
   require_ai_label: false,
 };
 
-const ATELIER_SAMPLES: { day: number; slot: string; status?: Status; segments: Segment[]; ai?: boolean; topic?: string }[] = [
+const ATELIER_SAMPLES: SamplePost[] = [
   {
-    day: 0,
+    day: 4,
     slot: "08:30",
     topic: "工藝筆記",
     segments: [
@@ -110,7 +159,7 @@ const ATELIER_SAMPLES: { day: number; slot: string; status?: Status; segments: S
     ],
   },
   {
-    day: 1,
+    day: 5,
     slot: "19:30",
     status: "APPROVED",
     topic: "空間設計",
@@ -126,12 +175,7 @@ const ATELIER_SAMPLES: { day: number; slot: string; status?: Status; segments: S
 
 export async function demoPosts(): Promise<Post[]> {
   const out: Post[] = [];
-  const buildFor = async (
-    brandId: string,
-    policy: BrandPolicy,
-    prefix: string,
-    list: { day: number; slot: string; status?: Status; segments: Segment[]; ai?: boolean; topic?: string }[],
-  ) => {
+  const buildFor = async (brandId: string, policy: BrandPolicy, prefix: string, list: SamplePost[]) => {
     const monday = new Date(`${defaultWeekStart(policy.timezone)}T00:00:00Z`);
     for (const [i, s] of list.entries()) {
       const day = new Date(monday);
@@ -145,6 +189,8 @@ export async function demoPosts(): Promise<Post[]> {
         id: `${prefix}_${i}`,
         brand_id: brandId,
         batch_id: "demo-week",
+        candidate_group: s.candidate_group ?? null,
+        reviewer_note: s.reviewer_note ?? null,
         scheduled_at: scheduled,
         status: s.status ?? "DRAFT",
         segments: s.segments,

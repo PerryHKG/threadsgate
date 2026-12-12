@@ -74,7 +74,9 @@ curl -fsSL -X POST "$THREADSGATE_URL/api/agent/batches" \
     },
     "posts": [
       {
-        "client_ref": "mon-am-fx",
+        "client_ref": "mon-am-fx-a",
+        "candidate_group": "radar-2026-12-14-0830",
+        "reviewer_note": "Source: Q4 FX Spread Benchmark (2026-12-11) · Inputs: EUR 250k B2B payout",
         "local_date": "2026-12-14",
         "slot": "08:30",
         "topic_tag": "FintechOps",

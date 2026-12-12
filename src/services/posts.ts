@@ -68,6 +68,28 @@ function parseTopicTag(v: unknown): string | null {
   return v;
 }
 
+const CANDIDATE_GROUP_RE = /^[\w.-]{1,64}$/;
+const MAX_REVIEWER_NOTE = 2000;
+
+function parseCandidateGroup(v: unknown): string | null {
+  if (v === undefined || v === null || v === "") return null;
+  if (typeof v !== "string" || !CANDIDATE_GROUP_RE.test(v)) {
+    throw new HttpError(400, "BAD_CANDIDATE_GROUP", "candidate_group: 1–64 chars [A-Za-z0-9_.-]");
+  }
+  return v;
+}
+
+function parseReviewerNote(v: unknown): string | null {
+  if (v === undefined || v === null || v === "") return null;
+  if (typeof v !== "string") throw new HttpError(400, "BAD_REVIEWER_NOTE", "reviewer_note must be a string");
+  const normalized = normalizeNewlines(v).trim();
+  if (!normalized) return null;
+  if (normalized.length > MAX_REVIEWER_NOTE) {
+    throw new HttpError(400, "BAD_REVIEWER_NOTE", `reviewer_note must be <= ${MAX_REVIEWER_NOTE} chars`);
+  }
+  return normalized;
+}
+
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 
@@ -240,6 +262,7 @@ export async function rejectPolicy(deps: PostDeps, principal: Principal, brandId
 export interface IngestResult {
   client_ref: string;
   post_id: string;
+  candidate_group: string | null;
   status: "created" | "exists";
   scheduled_at: string;
   content_sha256: string;
@@ -247,7 +270,7 @@ export interface IngestResult {
 }
 
 /**
- * Agent pushes a weekly batch. Idempotent per (brand, batch_id, client_ref).
+ * Agent pushes a weekly or candidate batch. Idempotent per (brand, batch_id, client_ref).
  * Posts are linted against the ACTIVE policy; a differing `policy` in the batch only becomes a proposal.
  */
 export async function ingestBatch(deps: PostDeps, principal: Principal, body: unknown): Promise<{ policy: PolicyState; results: IngestResult[] }> {
@@ -259,6 +282,7 @@ export async function ingestBatch(deps: PostDeps, principal: Principal, body: un
   if (!Array.isArray(b.posts) || b.posts.length === 0 || b.posts.length > 100) {
     throw new HttpError(400, "BAD_POSTS", "posts must be an array of 1..100");
   }
+  const batchGroup = parseCandidateGroup(b.candidate_group);
   const pstate = await upsertPolicy(deps, principal, b.policy);
   const { brand_id } = pstate;
   const { policy, sha: policySha } = await brandPolicy(deps.store, brand_id);
@@ -275,6 +299,7 @@ export async function ingestBatch(deps: PostDeps, principal: Principal, body: un
       results.push({
         client_ref: clientRef,
         post_id: id,
+        candidate_group: existing.candidate_group ?? null,
         status: "exists",
         scheduled_at: existing.scheduled_at,
         content_sha256: existing.content_sha256,
@@ -287,6 +312,8 @@ export async function ingestBatch(deps: PostDeps, principal: Principal, body: un
     await checkMedia(deps, segments);
     const isAi = Boolean(p.is_made_with_ai ?? policy.require_ai_label);
     const topic = parseTopicTag(p.topic_tag);
+    const candidateGroup = p.candidate_group !== undefined ? parseCandidateGroup(p.candidate_group) : batchGroup;
+    const reviewerNote = parseReviewerNote(p.reviewer_note);
     const scheduledAt = resolveSchedule(p, policy, now, true);
     const lint = lintSegments(segments, policy, { isMadeWithAi: isAi });
     const sha = await canonicalPostHash({ brand_id, segments, is_made_with_ai: isAi, topic_tag: topic });
@@ -296,6 +323,8 @@ export async function ingestBatch(deps: PostDeps, principal: Principal, body: un
       id,
       brand_id,
       batch_id: b.batch_id,
+      candidate_group: candidateGroup,
+      reviewer_note: reviewerNote,
       scheduled_at: scheduledAt,
       status: "DRAFT",
       segments_json: JSON.stringify(segments),
@@ -315,8 +344,16 @@ export async function ingestBatch(deps: PostDeps, principal: Principal, body: un
       updated_at: at,
     };
     await deps.store.insertPost(row);
-    await deps.store.audit({ brand_id, post_id: id, actor: "agent", action: "post.created", content_sha256: sha, detail: { batch_id: b.batch_id, client_ref: clientRef }, at });
-    results.push({ client_ref: clientRef, post_id: id, status: "created", scheduled_at: scheduledAt, content_sha256: sha, lint });
+    await deps.store.audit({
+      brand_id,
+      post_id: id,
+      actor: "agent",
+      action: "post.created",
+      content_sha256: sha,
+      detail: { batch_id: b.batch_id, client_ref: clientRef, ...(candidateGroup ? { candidate_group: candidateGroup } : {}) },
+      at,
+    });
+    results.push({ client_ref: clientRef, post_id: id, candidate_group: candidateGroup, status: "created", scheduled_at: scheduledAt, content_sha256: sha, lint });
   }
   return { policy: pstate, results };
 }
@@ -342,6 +379,7 @@ export async function editPost(deps: PostDeps, principal: Principal, id: string,
   if (b.segments !== undefined) await checkMedia(deps, segments);
   const isAi = b.is_made_with_ai !== undefined ? Boolean(b.is_made_with_ai) : post.is_made_with_ai === 1;
   const topic = b.topic_tag !== undefined ? parseTopicTag(b.topic_tag) : post.topic_tag;
+  const reviewerNote = b.reviewer_note !== undefined ? parseReviewerNote(b.reviewer_note) : (post.reviewer_note ?? null);
   const hasSchedulePatch = b.local_date !== undefined || b.slot !== undefined || b.scheduled_at !== undefined;
   const scheduledAt = hasSchedulePatch ? resolveSchedule(b, policy, now, principal.kind === "agent", post.scheduled_at) : post.scheduled_at;
 
@@ -354,6 +392,7 @@ export async function editPost(deps: PostDeps, principal: Principal, id: string,
     lint_json: JSON.stringify(lint),
     is_made_with_ai: isAi ? 1 : 0,
     topic_tag: topic,
+    reviewer_note: reviewerNote,
     scheduled_at: scheduledAt,
     policy_sha256: policySha,
     updated_at: at,
@@ -369,6 +408,27 @@ export async function editPost(deps: PostDeps, principal: Principal, id: string,
     at,
   });
   return mustGet(deps.store, id);
+}
+
+/**
+ * Pick-1-of-N candidate selection: once a human approves or publishes one option in a
+ * `candidate_group`, automatically revoke any remaining DRAFT siblings and record an audit trail.
+ */
+async function dismissCandidateSiblings(deps: PostDeps, post: PostRow, actor: string, via: "approve" | "publish_now", at: string): Promise<number> {
+  if (!post.candidate_group) return 0;
+  const revoked = await deps.store.revokeCandidateSiblings(post.brand_id, post.candidate_group, post.id, at);
+  for (const sib of revoked) {
+    await deps.store.audit({
+      brand_id: post.brand_id,
+      post_id: sib.id,
+      actor,
+      action: "post.sibling_revoked",
+      content_sha256: sib.content_sha256,
+      detail: { candidate_group: post.candidate_group, chosen_post_id: post.id, via },
+      at,
+    });
+  }
+  return revoked.length;
 }
 
 /** "Approve what you saw": the reviewer submits the hash their screen rendered. */
@@ -394,7 +454,16 @@ export async function approvePost(deps: PostDeps, principal: Principal, id: stri
   if (!(await deps.store.approve(id, sha, principal.email, at))) {
     throw new HttpError(409, "STALE_VIEW", "post changed concurrently; reload and review again");
   }
-  await deps.store.audit({ brand_id: post.brand_id, post_id: id, actor: principal.email, action: "post.approved", content_sha256: sha, at });
+  const dismissedSiblings = await dismissCandidateSiblings(deps, post, principal.email, "approve", at);
+  await deps.store.audit({
+    brand_id: post.brand_id,
+    post_id: id,
+    actor: principal.email,
+    action: "post.approved",
+    content_sha256: sha,
+    detail: post.candidate_group ? { candidate_group: post.candidate_group, dismissed_siblings: dismissedSiblings } : undefined,
+    at,
+  });
   return mustGet(deps.store, id);
 }
 
@@ -466,8 +535,17 @@ export async function publishNowPost(deps: PostDeps, publisher: PublisherDeps, p
   if (!(await deps.store.expedite(id, sha, viaDraft ? principal.email : null, at))) {
     throw new HttpError(409, "STALE_VIEW", "post changed concurrently; reload and review again");
   }
+  const dismissedSiblings = await dismissCandidateSiblings(deps, post, principal.email, "publish_now", at);
   if (viaDraft) {
-    await deps.store.audit({ brand_id: post.brand_id, post_id: id, actor: principal.email, action: "post.approved", content_sha256: sha, detail: { via: "publish_now" }, at });
+    await deps.store.audit({
+      brand_id: post.brand_id,
+      post_id: id,
+      actor: principal.email,
+      action: "post.approved",
+      content_sha256: sha,
+      detail: { via: "publish_now", ...(post.candidate_group ? { candidate_group: post.candidate_group, dismissed_siblings: dismissedSiblings } : {}) },
+      at,
+    });
   }
   await deps.store.audit({
     brand_id: post.brand_id,
@@ -475,7 +553,7 @@ export async function publishNowPost(deps: PostDeps, publisher: PublisherDeps, p
     actor: principal.email,
     action: "post.publish_now",
     content_sha256: sha,
-    detail: { from_status: post.status, schedule_from: post.scheduled_at, schedule_to: at },
+    detail: { from_status: post.status, schedule_from: post.scheduled_at, schedule_to: at, ...(dismissedSiblings > 0 ? { dismissed_siblings: dismissedSiblings } : {}) },
     at,
   });
 
@@ -489,6 +567,8 @@ export function presentPost(p: PostRow) {
     id: p.id,
     brand_id: p.brand_id,
     batch_id: p.batch_id,
+    candidate_group: p.candidate_group ?? null,
+    reviewer_note: p.reviewer_note ?? null,
     scheduled_at: p.scheduled_at,
     status: p.status,
     segments: JSON.parse(p.segments_json) as Segment[],

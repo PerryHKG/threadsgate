@@ -18,6 +18,8 @@ export interface Post {
   id: string;
   brand_id: string;
   batch_id: string | null;
+  candidate_group: string | null;
+  reviewer_note: string | null;
   scheduled_at: string;
   status: Status;
   segments: Segment[];
@@ -64,6 +66,7 @@ export interface Patch {
   segments?: Segment[];
   is_made_with_ai?: boolean;
   topic_tag?: string | null;
+  reviewer_note?: string | null;
   local_date?: string;
   slot?: string;
   scheduled_at?: string;
@@ -299,11 +302,25 @@ export class DemoApi implements Api {
     if (!b.pending || sha !== b.pendingSha) throw new ApiError(409, "STALE_VIEW", "no matching pending policy");
     b.pending = b.pendingSha = null;
   }
+  private dismissSiblings_(chosen: Post, via: "approve" | "publish_now", at: string): number {
+    if (!chosen.candidate_group) return 0;
+    let dismissed = 0;
+    for (const sib of this.store.values()) {
+      if (sib.brand_id === chosen.brand_id && sib.candidate_group === chosen.candidate_group && sib.id !== chosen.id && sib.status === "DRAFT") {
+        sib.status = "REVOKED";
+        sib.approved_sha256 = sib.approved_by = sib.approved_at = null;
+        sib.updated_at = at;
+        this.audit_(sib, "post.sibling_revoked", { candidate_group: chosen.candidate_group, chosen_post_id: chosen.id, via });
+        dismissed++;
+      }
+    }
+    return dismissed;
+  }
   async posts(brandId: string, from: string, to: string) {
     await this.ready;
     return [...this.store.values()]
       .filter((p) => p.brand_id === brandId && p.scheduled_at >= from && p.scheduled_at < to)
-      .sort((a, b) => a.scheduled_at.localeCompare(b.scheduled_at))
+      .sort((a, b) => a.scheduled_at.localeCompare(b.scheduled_at) || a.id.localeCompare(b.id))
       .map((p) => this.clone(p));
   }
   async patch(id: string, patch: Patch) {
@@ -331,6 +348,7 @@ export class DemoApi implements Api {
     if (patch.segments) p.segments = patch.segments;
     if (patch.is_made_with_ai !== undefined) p.is_made_with_ai = patch.is_made_with_ai;
     if (patch.topic_tag !== undefined) p.topic_tag = patch.topic_tag;
+    if (patch.reviewer_note !== undefined) p.reviewer_note = patch.reviewer_note;
     const from = p.content_sha256;
     p.content_sha256 = await canonicalPostHash({ brand_id: p.brand_id, segments: p.segments, is_made_with_ai: p.is_made_with_ai, topic_tag: p.topic_tag });
     p.lint = lintSegments(p.segments, b.policy, { isMadeWithAi: p.is_made_with_ai });
@@ -350,11 +368,13 @@ export class DemoApi implements Api {
     if (p.status !== "DRAFT") throw new ApiError(409, "NOT_DRAFT", `post is ${p.status}`);
     if (p.content_sha256 !== sha) throw new ApiError(409, "STALE_VIEW", "content changed since you loaded it");
     if (hasBlocking(p.lint)) throw new ApiError(422, "LINT_BLOCKING", "P0 lint findings must be fixed first");
+    const at = new Date().toISOString();
     p.status = "APPROVED";
     p.approved_sha256 = sha;
     p.approved_by = this.email;
-    p.approved_at = p.updated_at = new Date().toISOString();
-    this.audit_(p, "post.approved");
+    p.approved_at = p.updated_at = at;
+    const dismissed = this.dismissSiblings_(p, "approve", at);
+    this.audit_(p, "post.approved", p.candidate_group ? { candidate_group: p.candidate_group, dismissed_siblings: dismissed } : undefined);
     return this.clone(p);
   }
   async revoke(id: string) {
@@ -384,13 +404,14 @@ export class DemoApi implements Api {
     if (p.status === "DRAFT" && hasBlocking(p.lint)) throw new ApiError(422, "LINT_BLOCKING", "P0 lint findings must be fixed first");
     const at = new Date().toISOString();
     const from = p.status;
+    const dismissed = this.dismissSiblings_(p, "publish_now", at);
     if (from === "DRAFT") {
       p.approved_sha256 = sha;
       p.approved_by = this.email;
       p.approved_at = at;
-      this.audit_(p, "post.approved", { via: "publish_now" });
+      this.audit_(p, "post.approved", { via: "publish_now", ...(p.candidate_group ? { candidate_group: p.candidate_group, dismissed_siblings: dismissed } : {}) });
     }
-    this.audit_(p, "post.publish_now", { from_status: from, schedule_from: p.scheduled_at, schedule_to: at });
+    this.audit_(p, "post.publish_now", { from_status: from, schedule_from: p.scheduled_at, schedule_to: at, ...(dismissed > 0 ? { dismissed_siblings: dismissed } : {}) });
     p.scheduled_at = at;
     p.status = "PUBLISHED";
     p.attempt_count += 1;

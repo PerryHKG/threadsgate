@@ -119,7 +119,7 @@ export class MemoryStore implements Store {
   async listPosts(brandId: string, from: string, to: string) {
     return [...this.posts.values()]
       .filter((p) => p.brand_id === brandId && p.scheduled_at >= from && p.scheduled_at < to)
-      .sort((a, b) => a.scheduled_at.localeCompare(b.scheduled_at))
+      .sort((a, b) => a.scheduled_at.localeCompare(b.scheduled_at) || a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id))
       .map((p) => ({ ...p }));
   }
   async updateContent(id: string, u: ContentUpdate) {
@@ -139,6 +139,16 @@ export class MemoryStore implements Store {
     if (!p || !["DRAFT", "APPROVED", "FAILED"].includes(p.status)) return false;
     Object.assign(p, { status: "REVOKED", approved_sha256: null, approved_by: null, approved_at: null, updated_at: at });
     return true;
+  }
+  async revokeCandidateSiblings(brandId: string, candidateGroup: string, chosenId: string, at: string) {
+    const revoked: PostRow[] = [];
+    for (const p of [...this.posts.values()].sort((a, b) => a.id.localeCompare(b.id))) {
+      if (p.brand_id === brandId && p.candidate_group === candidateGroup && p.id !== chosenId && p.status === "DRAFT") {
+        Object.assign(p, { status: "REVOKED", approved_sha256: null, approved_by: null, approved_at: null, updated_at: at });
+        revoked.push({ ...p });
+      }
+    }
+    return revoked;
   }
   async reopen(id: string, at: string) {
     const p = this.posts.get(id);

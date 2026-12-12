@@ -523,3 +523,126 @@ describe("policy changes need human acknowledgement (maker cannot edit the check
     });
   });
 });
+
+describe("pick 1 of N candidate groups (ThreadsRadar)", () => {
+  let store: MemoryStore;
+  let threads: FakeThreads;
+  let pubDeps: PublisherDeps;
+
+  beforeEach(() => {
+    clock = new Date("2026-12-05T14:00:00.000Z");
+    store = new MemoryStore();
+    threads = new FakeThreads();
+    pubDeps = {
+      store,
+      threads,
+      decryptToken: tokenDecryptor(KEY),
+      mediaUrl: (m) => `https://gate.example.com/media/${m.sha256}.${m.ext}`,
+      now,
+      sleep: async () => {},
+    };
+  });
+
+  it("persists candidate_group and reviewer_note without altering canonicalPostHash", async () => {
+    const plain = await seed(store, [ONE_F, TWO_F], "08:30", "2026-12-07");
+    const { results } = await ingestBatch(postDeps(store), AGENT, {
+      batch_id: "2026-W50-radar",
+      policy: ACME_POLICY,
+      candidate_group: "radar-2026-12-07-am",
+      posts: [
+        {
+          client_ref: "opt-a",
+          local_date: "2026-12-07",
+          slot: "08:30",
+          reviewer_note: "Source: Q4 FX Bulletin (2026-12-04) · Input: USD 250k",
+          segments: [{ text: ONE_F }, { text: TWO_F }],
+        },
+      ],
+    });
+    expect(results[0]!.content_sha256).toBe(plain.content_sha256);
+    expect(results[0]!.candidate_group).toBe("radar-2026-12-07-am");
+    const stored = (await store.getPost(results[0]!.post_id))!;
+    expect(stored.candidate_group).toBe("radar-2026-12-07-am");
+    expect(stored.reviewer_note).toBe("Source: Q4 FX Bulletin (2026-12-04) · Input: USD 250k");
+  });
+
+  it("approving 1 candidate in a 3-option group auto-revokes the other 2 DRAFT siblings with audit logs, leaving unrelated drafts untouched", async () => {
+    const { policy, results } = await ingestBatch(postDeps(store), AGENT, {
+      batch_id: "radar-run-1",
+      policy: ACME_POLICY,
+      posts: [
+        { client_ref: "opt-a", candidate_group: "radar-mon-am", local_date: "2026-12-07", slot: "08:30", segments: [{ text: ONE_F + "\n\nA" }] },
+        { client_ref: "opt-b", candidate_group: "radar-mon-am", local_date: "2026-12-07", slot: "08:30", segments: [{ text: ONE_F + "\n\nB" }] },
+        { client_ref: "opt-c", candidate_group: "radar-mon-am", local_date: "2026-12-07", slot: "08:30", segments: [{ text: ONE_F + "\n\nC" }] },
+        { client_ref: "evening-solo", local_date: "2026-12-07", slot: "19:30", segments: [{ text: ONE_F + "\n\nSolo" }] },
+      ],
+    });
+    await ackPolicy(postDeps(store), HUMAN, policy.brand_id, { policy_sha256: policy.active_sha256 });
+
+    const [optA, optB, optC, solo] = results;
+    await approvePost(postDeps(store), HUMAN, optB!.post_id, { content_sha256: optB!.content_sha256 });
+
+    expect((await store.getPost(optB!.post_id))!.status).toBe("APPROVED");
+    expect((await store.getPost(optA!.post_id))!.status).toBe("REVOKED");
+    expect((await store.getPost(optC!.post_id))!.status).toBe("REVOKED");
+    expect((await store.getPost(solo!.post_id))!.status).toBe("DRAFT");
+
+    const sibAudits = store.auditLog.filter((a) => a.action === "post.sibling_revoked");
+    expect(sibAudits).toHaveLength(2);
+    expect(sibAudits.map((a) => a.post_id).sort()).toEqual([optA!.post_id, optC!.post_id].sort());
+    expect(sibAudits[0]!.detail).toMatchObject({
+      candidate_group: "radar-mon-am",
+      chosen_post_id: optB!.post_id,
+      via: "approve",
+    });
+
+    const summary = (await store.listBrands()).find((b) => b.id === "acme")!;
+    expect(summary.draft_count).toBe(1);
+    expect(summary.approved_count).toBe(1);
+  });
+
+  it("publishNow on a DRAFT candidate publishes the winner and auto-revokes sibling drafts", async () => {
+    const { policy, results } = await ingestBatch(postDeps(store), AGENT, {
+      batch_id: "radar-run-2",
+      policy: ACME_POLICY,
+      candidate_group: "radar-tue-am",
+      posts: [
+        { client_ref: "opt-1", local_date: "2026-12-08", slot: "08:30", segments: [{ text: ONE_F + "\n\n1" }] },
+        { client_ref: "opt-2", local_date: "2026-12-08", slot: "08:30", segments: [{ text: ONE_F + "\n\n2" }] },
+        { client_ref: "opt-3", local_date: "2026-12-08", slot: "08:30", segments: [{ text: ONE_F + "\n\n3" }] },
+      ],
+    });
+    await ackPolicy(postDeps(store), HUMAN, policy.brand_id, { policy_sha256: policy.active_sha256 });
+    await connect(store);
+
+    const [c1, c2, c3] = results;
+    const { outcome, post } = await publishNowPost(postDeps(store), pubDeps, HUMAN, c1!.post_id, { content_sha256: c1!.content_sha256 });
+    expect(outcome.result).toBe("PUBLISHED");
+    expect(post.status).toBe("PUBLISHED");
+    expect((await store.getPost(c2!.post_id))!.status).toBe("REVOKED");
+    expect((await store.getPost(c3!.post_id))!.status).toBe("REVOKED");
+    expect(store.auditLog.filter((a) => a.action === "post.sibling_revoked" && a.detail?.via === "publish_now")).toHaveLength(2);
+  });
+
+  it("rejects malformed candidate_group or oversized reviewer_note", async () => {
+    await expectHttp(
+      ingestBatch(postDeps(store), AGENT, {
+        batch_id: "bad-cg",
+        policy: ACME_POLICY,
+        posts: [{ client_ref: "a", candidate_group: "bad space/slash", local_date: "2026-12-08", slot: "08:30", segments: [{ text: ONE_F }] }],
+      }),
+      400,
+      "BAD_CANDIDATE_GROUP",
+    );
+    await expectHttp(
+      ingestBatch(postDeps(store), AGENT, {
+        batch_id: "bad-rn",
+        policy: ACME_POLICY,
+        posts: [{ client_ref: "a", reviewer_note: "x".repeat(2001), local_date: "2026-12-08", slot: "08:30", segments: [{ text: ONE_F }] }],
+      }),
+      400,
+      "BAD_REVIEWER_NOTE",
+    );
+  });
+});
+

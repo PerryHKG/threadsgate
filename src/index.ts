@@ -92,11 +92,26 @@ function range(url: URL): { from: string; to: string } {
   return { from: new Date(from).toISOString(), to: new Date(to).toISOString() };
 }
 
-function withUiHeaders(res: Response, connectSrc: string, cache: string): Response {
+function uiContentType(pathname: string): string | null {
+  if (pathname.endsWith(".js") || pathname.endsWith(".mjs")) return "text/javascript; charset=utf-8";
+  if (pathname.endsWith(".css")) return "text/css; charset=utf-8";
+  if (pathname.endsWith(".svg")) return "image/svg+xml";
+  if (pathname.endsWith(".png")) return "image/png";
+  if (pathname.endsWith(".json")) return "application/json; charset=utf-8";
+  if (pathname.endsWith(".html") || pathname.endsWith("/")) return "text/html; charset=utf-8";
+  return null;
+}
+
+function withUiHeaders(res: Response, pathname: string, connectSrc: string, cache: string): Response {
   const out = new Response(res.body, res);
+  const inferred = uiContentType(pathname);
+  if (res.ok && inferred) {
+    out.headers.set("content-type", inferred);
+  }
   out.headers.set("cache-control", cache);
   out.headers.set("x-frame-options", "DENY");
   out.headers.set("referrer-policy", "no-referrer");
+  out.headers.set("x-content-type-options", "nosniff");
   out.headers.set(
     "content-security-policy",
     `default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src ${connectSrc}; frame-ancestors 'none'; base-uri 'none'`,
@@ -113,22 +128,23 @@ function requireBrand(url: URL): string {
 async function route(req: Request, env: Env, url: URL): Promise<Response> {
   const { pathname } = url;
   const method = req.method;
+  const isRead = method === "GET" || method === "HEAD";
 
   if (pathname === "/healthz") return json({ ok: true });
-  if ((method === "GET" || method === "HEAD") && pathname.startsWith("/media/")) {
+  if (isRead && pathname.startsWith("/media/")) {
     return serveMedia(env.MEDIA, pathname.slice("/media/".length), method === "HEAD");
   }
 
-  if (method === "GET" && (pathname === "/" || pathname === "/app")) return Response.redirect(new URL("/app/", url).toString(), 302);
-  if (method === "GET" && pathname === "/demo") return Response.redirect(new URL("/demo/", url).toString(), 302);
-  if (method === "GET" && pathname.startsWith("/demo/")) {
+  if (isRead && (pathname === "/" || pathname === "/app")) return Response.redirect(new URL("/app/", url).toString(), 302);
+  if (isRead && pathname === "/demo") return Response.redirect(new URL("/demo/", url).toString(), 302);
+  if (isRead && pathname.startsWith("/demo/")) {
     // Public, data-free demo: the bundle runs DemoApi in the browser; it never calls /api/*.
-    return withUiHeaders(await env.ASSETS.fetch(req), "'none'", "public, max-age=300");
+    return withUiHeaders(await env.ASSETS.fetch(req), pathname, "'none'", "public, max-age=300");
   }
-  if (method === "GET" && pathname.startsWith("/app/")) {
+  if (isRead && pathname.startsWith("/app/")) {
     const viewer = await resolvePrincipal(req, env);
     if (viewer?.kind !== "human") return new Response("Forbidden: approver sign-in required.\n", { status: 403 });
-    return withUiHeaders(await env.ASSETS.fetch(req), "'self'", "no-store");
+    return withUiHeaders(await env.ASSETS.fetch(req), pathname, "'self'", "no-store");
   }
 
   const zone = pathname.startsWith("/api/agent/") ? "agent" : pathname.startsWith("/api/human/") || pathname.startsWith("/oauth/") ? "human" : null;

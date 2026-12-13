@@ -28,7 +28,7 @@ Required environment variables for live push:
 
 ---
 
-## Step 1 — Load Brand Radar Config, Policy, Content Ledger & Recent Insights
+## Step 1 — Load Brand Config, Policy, Content Ledger, Insights & Pending Human Requests
 
 Read the target brand's files (typically stored in the operator's private repository):
 1. `RADAR_CONFIG.json`:
@@ -90,7 +90,7 @@ Activate and follow **`threadsgate-studio` v2.0 in Autonomous Mode** (`studio_v2
 
 ---
 
-## Step 4 — Push Candidate Group & Radar Intelligence Feed to `threadsgate`
+## Step 4 — Push Candidate Group, Fulfill Draft Requests & Publish Radar Feed
 
 1. Run `studio_pipeline.py push --build-dir <build_dir> --url "$THREADSGATE_URL"`.
 2. Confirm `results[]` reports `0` P0 findings, `candidate_group` set on all `3` drafts, and `uploaded_media == 3`.

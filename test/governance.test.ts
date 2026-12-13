@@ -4,7 +4,14 @@ import type { Principal } from "../src/lib/auth";
 import { ackPolicy, approvePost, editPost, HttpError, ingestBatch, presentPost, publishNowPost, rejectPolicy, reopenPost, revokePost, upsertPolicy, type PostDeps } from "../src/services/posts";
 import { publishDue, type PublisherDeps } from "../src/services/publisher";
 import { buildInsightsSummary, syncBrandInsights, syncPostInsights, syncRecentInsights, type InsightsDeps } from "../src/services/insights";
-import { listBrandRadarRuns, recordRadarRun } from "../src/services/radar";
+import {
+  cancelRadarDraftRequest,
+  createRadarDraftRequest,
+  fulfillRadarDraftRequest,
+  listBrandRadarDraftRequests,
+  listBrandRadarRuns,
+  recordRadarRun,
+} from "../src/services/radar";
 import {
   configureBrandWebAnalytics,
   getBrandWebAnalytics,
@@ -942,6 +949,103 @@ describe("threads insights scoreboard & top hooks export", () => {
     const loaded = await getBrandWebAnalytics(store, "acme", 14);
     expect(loaded.data?.totals.payment_clicks).toBe(1);
     expect(normalizeWebAnalyticsPayload({ byEvent: [{ event_name: "page_visit", count: 5 }] }, 30).totals.visits).toBe(5);
+  });
+
+  it("enforces Maker-Checker lifecycle on two-way Radar human->agent draft requests", async () => {
+    const store = new MemoryStore();
+    await upsertPolicy(postDeps(store), AGENT, ACME_POLICY);
+    await ackPolicy(postDeps(store), HUMAN, "acme", { policy_sha256: (await store.getBrand("acme"))!.policy_sha256 });
+
+    // Maker agent CANNOT create human draft requests
+    await expect(
+      createRadarDraftRequest(store, AGENT, { brand_id: "acme", topic_title: "Agent trying to queue itself" }, now()),
+    ).rejects.toMatchObject({ code: "HUMAN_REQUIRED" });
+
+    // Human creates a draft request from a watching Radar topic
+    const created = await createRadarDraftRequest(
+      store,
+      HUMAN,
+      {
+        brand_id: "acme",
+        radar_run_id: "rad_1",
+        topic_title: "FedNow B2B Batch Limit Expansion",
+        angle: "Friday cutoff fee trap",
+        market: "US",
+        source_name: "Fed Services",
+        source_url: "https://acme.example.com/fednow",
+        human_note: "Use Archetype E chat format",
+      },
+      now(),
+    );
+    expect(created.created).toBe(true);
+    expect(created.request.status).toBe("PENDING");
+    expect(created.request.requested_by).toBe(HUMAN.email);
+
+    // Duplicate PENDING request for exact same title is idempotent
+    const dup = await createRadarDraftRequest(
+      store,
+      HUMAN,
+      { brand_id: "acme", topic_title: "  fednow b2b batch limit expansion  " },
+      now(),
+    );
+    expect(dup.created).toBe(false);
+    expect(dup.request.id).toBe(created.request.id);
+
+    // Agent polls pending requests
+    const pending = await listBrandRadarDraftRequests(store, "acme", "PENDING", 10);
+    expect(pending).toHaveLength(1);
+    expect(pending[0]!.human_note).toBe("Use Archetype E chat format");
+
+    // Agent CANNOT cancel a human request
+    await expect(cancelRadarDraftRequest(store, AGENT, created.request.id, now())).rejects.toMatchObject({
+      code: "HUMAN_REQUIRED",
+    });
+
+    // Fulfill requires a real post belonging to the SAME brand
+    await expect(
+      fulfillRadarDraftRequest(store, AGENT, created.request.id, { post_id: "missing_post" }, now()),
+    ).rejects.toMatchObject({ code: "POST_NOT_FOUND" });
+
+    // Create a post on a different brand and verify cross-brand fulfill is blocked
+    const betaPolicy = { ...ACME_POLICY, brand_id: "beta", display_name: "Beta" };
+    await upsertPolicy(postDeps(store), AGENT, betaPolicy);
+    await ackPolicy(postDeps(store), HUMAN, "beta", { policy_sha256: (await store.getBrand("beta"))!.policy_sha256 });
+    const betaBatch = await ingestBatch(postDeps(store), AGENT, {
+      brand_id: "beta",
+      batch_id: "b_beta",
+      policy: betaPolicy,
+      posts: [{ client_ref: "b1", local_date: "2026-12-07", slot: "08:30", segments: [{ text: ONE_F, media: [] }] }],
+    });
+    await expect(
+      fulfillRadarDraftRequest(store, AGENT, created.request.id, { post_id: betaBatch.results[0]!.post_id }, now()),
+    ).rejects.toMatchObject({ code: "BRAND_MISMATCH" });
+
+    // Ingest draft on acme and fulfill cleanly
+    const acmeBatch = await ingestBatch(postDeps(store), AGENT, {
+      brand_id: "acme",
+      batch_id: "b_acme",
+      policy: ACME_POLICY,
+      posts: [{ client_ref: "a1", local_date: "2026-12-07", slot: "08:30", segments: [{ text: ONE_F, media: [] }] }],
+    });
+    const fulfilled = await fulfillRadarDraftRequest(
+      store,
+      AGENT,
+      created.request.id,
+      { post_id: acmeBatch.results[0]!.post_id },
+      now(),
+    );
+    expect(fulfilled.status).toBe("FULFILLED");
+    expect(fulfilled.fulfilled_post_id).toBe(acmeBatch.results[0]!.post_id);
+    expect(await listBrandRadarDraftRequests(store, "acme", "PENDING", 10)).toHaveLength(0);
+
+    // Human can create & cancel a second custom request
+    const second = await createRadarDraftRequest(store, HUMAN, { brand_id: "acme", topic_title: "Custom Q4 angle" }, now());
+    const cancelled = await cancelRadarDraftRequest(store, HUMAN, second.request.id, now());
+    expect(cancelled.status).toBe("CANCELLED");
+    // Cannot fulfill a cancelled request
+    await expect(
+      fulfillRadarDraftRequest(store, AGENT, second.request.id, { post_id: acmeBatch.results[0]!.post_id }, now()),
+    ).rejects.toMatchObject({ code: "REQUEST_NOT_PENDING" });
   });
 });
 

@@ -105,6 +105,38 @@ export interface RadarRunView {
   created_at: string;
 }
 
+export type RadarDraftRequestStatus = "PENDING" | "FULFILLED" | "CANCELLED";
+
+export interface RadarDraftRequestView {
+  id: string;
+  brand_id: string;
+  radar_run_id: string | null;
+  topic_title: string;
+  angle: string;
+  market: string | null;
+  source_name: string | null;
+  source_url: string | null;
+  published_at: string | null;
+  human_note: string | null;
+  status: RadarDraftRequestStatus;
+  requested_by: string;
+  requested_at: string;
+  fulfilled_post_id: string | null;
+  fulfilled_at: string | null;
+}
+
+export interface RadarDraftRequestInput {
+  brand_id: string;
+  radar_run_id?: string | null;
+  topic_title: string;
+  angle?: string;
+  market?: string | null;
+  source_name?: string | null;
+  source_url?: string | null;
+  published_at?: string | null;
+  human_note?: string | null;
+}
+
 export interface WebAnalyticsPayload {
   site_url: string | null;
   window_days: number;
@@ -228,6 +260,9 @@ export interface Api {
     days?: number,
   ): Promise<{ synced: number; native_synced?: number; skipped?: number; failed: number; summary: InsightsSummary }>;
   radarRuns(brandId: string, limit?: number): Promise<RadarRunView[]>;
+  radarRequests(brandId: string, limit?: number): Promise<RadarDraftRequestView[]>;
+  requestRadarDraft(input: RadarDraftRequestInput): Promise<RadarDraftRequestView>;
+  cancelRadarDraftRequest(id: string): Promise<RadarDraftRequestView>;
   webAnalytics(brandId: string, days?: number): Promise<WebAnalyticsView>;
   configureWebAnalytics(brandId: string, cfg: { web_analytics_url: string; bearer_token?: string }): Promise<{ configured_url: string | null; has_token: boolean }>;
   refreshWebAnalytics(brandId: string, days?: number): Promise<WebAnalyticsView>;
@@ -286,6 +321,22 @@ export class HttpApi implements Api {
   radarRuns(brandId: string, limit = 15) {
     const q = new URLSearchParams({ brand: brandId, limit: String(limit) });
     return this.call<RadarRunView[]>(`/api/human/radar?${q}`);
+  }
+  radarRequests(brandId: string, limit = 30) {
+    const q = new URLSearchParams({ brand: brandId, limit: String(limit) });
+    return this.call<RadarDraftRequestView[]>(`/api/human/radar/requests?${q}`);
+  }
+  requestRadarDraft(input: RadarDraftRequestInput) {
+    return this.call<RadarDraftRequestView>("/api/human/radar/requests", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+  cancelRadarDraftRequest(id: string) {
+    return this.call<RadarDraftRequestView>(`/api/human/radar/requests/${encodeURIComponent(id)}/cancel`, {
+      method: "POST",
+      body: "{}",
+    });
   }
   webAnalytics(brandId: string, days = 30) {
     const q = new URLSearchParams({ brand: brandId, days: String(days) });
@@ -749,9 +800,52 @@ export class DemoApi implements Api {
     }
     return { synced, native_synced: nativeSynced, skipped: 0, failed: 0, summary: await this.insights(brandId, days) };
   }
+  private radarRequestsMap: Record<string, RadarDraftRequestView[]> = {};
+
   async radarRuns(brandId: string): Promise<RadarRunView[]> {
     await this.ready;
     return JSON.parse(JSON.stringify(this.radarMap[brandId] ?? [])) as RadarRunView[];
+  }
+  async radarRequests(brandId: string): Promise<RadarDraftRequestView[]> {
+    await this.ready;
+    return JSON.parse(JSON.stringify(this.radarRequestsMap[brandId] ?? [])) as RadarDraftRequestView[];
+  }
+  async requestRadarDraft(input: RadarDraftRequestInput): Promise<RadarDraftRequestView> {
+    await this.ready;
+    const list = (this.radarRequestsMap[input.brand_id] ??= []);
+    const title = input.topic_title.trim();
+    const existing = list.find((r) => r.status === "PENDING" && r.topic_title.trim().toLowerCase() === title.toLowerCase());
+    if (existing) return JSON.parse(JSON.stringify(existing)) as RadarDraftRequestView;
+    const row: RadarDraftRequestView = {
+      id: `rreq_demo_${Date.now().toString(36)}`,
+      brand_id: input.brand_id,
+      radar_run_id: input.radar_run_id ?? null,
+      topic_title: title,
+      angle: input.angle?.trim() ?? "",
+      market: input.market ?? null,
+      source_name: input.source_name ?? null,
+      source_url: input.source_url ?? null,
+      published_at: input.published_at ?? null,
+      human_note: input.human_note?.trim() || null,
+      status: "PENDING",
+      requested_by: "approver@example.com",
+      requested_at: new Date().toISOString(),
+      fulfilled_post_id: null,
+      fulfilled_at: null,
+    };
+    list.unshift(row);
+    return JSON.parse(JSON.stringify(row)) as RadarDraftRequestView;
+  }
+  async cancelRadarDraftRequest(id: string): Promise<RadarDraftRequestView> {
+    await this.ready;
+    for (const list of Object.values(this.radarRequestsMap)) {
+      const found = list.find((r) => r.id === id);
+      if (found) {
+        found.status = "CANCELLED";
+        return JSON.parse(JSON.stringify(found)) as RadarDraftRequestView;
+      }
+    }
+    throw new ApiError(404, "REQUEST_NOT_FOUND", `draft request ${id} not found`);
   }
   async webAnalytics(brandId: string, days = 30): Promise<WebAnalyticsView> {
     await this.ready;

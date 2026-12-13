@@ -30,7 +30,14 @@ import {
 } from "./services/posts";
 import { publishDue, type PublisherDeps } from "./services/publisher";
 import { buildInsightsSummary, syncBrandInsights, syncPostInsights, syncRecentInsights, type InsightsDeps } from "./services/insights";
-import { listBrandRadarRuns, recordRadarRun } from "./services/radar";
+import {
+  cancelRadarDraftRequest,
+  createRadarDraftRequest,
+  fulfillRadarDraftRequest,
+  listBrandRadarDraftRequests,
+  listBrandRadarRuns,
+  recordRadarRun,
+} from "./services/radar";
 import { configureBrandWebAnalytics, getBrandWebAnalytics, pullBrandWebAnalytics, pushWebAnalyticsSnapshot } from "./services/web-analytics";
 import { buildAuthorizeUrl, completeOAuth, refreshTokens, tokenDecryptor } from "./services/accounts";
 
@@ -211,6 +218,15 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
       const lim = Number(url.searchParams.get("limit") ?? "10");
       return json(await listBrandRadarRuns(store, requireBrand(url), Number.isFinite(lim) ? lim : 10));
     }
+    if (method === "GET" && pathname === "/api/agent/radar/requests") {
+      const lim = Number(url.searchParams.get("limit") ?? "30");
+      const status = url.searchParams.get("status");
+      return json(await listBrandRadarDraftRequests(store, requireBrand(url), status, Number.isFinite(lim) ? lim : 30));
+    }
+    const agentRadarFulfill = /^\/api\/agent\/radar\/requests\/([\w-]+)\/fulfill$/.exec(pathname);
+    if (agentRadarFulfill && method === "POST") {
+      return json(await fulfillRadarDraftRequest(store, principal, agentRadarFulfill[1] as string, await readJson(req), new Date()));
+    }
     if (method === "POST" && pathname === "/api/agent/analytics/web") {
       return json(await pushWebAnalyticsSnapshot(store, principal, await readJson(req), new Date()), 201);
     }
@@ -289,6 +305,19 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
   if (method === "GET" && pathname === "/api/human/radar") {
     const lim = Number(url.searchParams.get("limit") ?? "15");
     return json(await listBrandRadarRuns(store, requireBrand(url), Number.isFinite(lim) ? lim : 15));
+  }
+  if (method === "GET" && pathname === "/api/human/radar/requests") {
+    const lim = Number(url.searchParams.get("limit") ?? "30");
+    const status = url.searchParams.get("status");
+    return json(await listBrandRadarDraftRequests(store, requireBrand(url), status, Number.isFinite(lim) ? lim : 30));
+  }
+  if (method === "POST" && pathname === "/api/human/radar/requests") {
+    const res = await createRadarDraftRequest(store, human, await readJson(req), new Date());
+    return json(res.request, res.created ? 201 : 200);
+  }
+  const humanRadarCancel = /^\/api\/human\/radar\/requests\/([\w-]+)\/cancel$/.exec(pathname);
+  if (humanRadarCancel && method === "POST") {
+    return json(await cancelRadarDraftRequest(store, human, humanRadarCancel[1] as string, new Date()));
   }
   if (method === "GET" && pathname === "/api/human/web-analytics") {
     return json(await getBrandWebAnalytics(store, requireBrand(url), daysParam(url)));

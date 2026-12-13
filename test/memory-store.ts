@@ -8,6 +8,8 @@ import type {
   ContentUpdate,
   PostRow,
   PostStatus,
+  RadarDraftRequestRow,
+  RadarDraftRequestStatus,
   RadarRunRow,
   Store,
   WebAnalyticsSnapshotRow,
@@ -297,6 +299,42 @@ export class MemoryStore implements Store {
       .sort((a, b) => b.run_at.localeCompare(a.run_at) || b.created_at.localeCompare(a.created_at))
       .slice(0, limit)
       .map((r) => ({ ...r }));
+  }
+
+  radarRequests = new Map<string, RadarDraftRequestRow>();
+
+  async insertRadarDraftRequest(row: RadarDraftRequestRow) {
+    this.radarRequests.set(row.id, { ...row });
+  }
+
+  async getRadarDraftRequest(id: string) {
+    const r = this.radarRequests.get(id);
+    return r ? { ...r } : null;
+  }
+
+  async listRadarDraftRequests(brandId: string, status: RadarDraftRequestStatus | null, limit: number) {
+    return [...this.radarRequests.values()]
+      .filter((r) => r.brand_id === brandId && (status === null || r.status === status))
+      .sort((a, b) => b.requested_at.localeCompare(a.requested_at) || b.id.localeCompare(a.id))
+      .slice(0, limit)
+      .map((r) => ({ ...r }));
+  }
+
+  async updateRadarDraftRequestStatus(
+    id: string,
+    expectedStatus: RadarDraftRequestStatus,
+    nextStatus: RadarDraftRequestStatus,
+    fulfilledPostId: string | null,
+    at: string,
+  ) {
+    const r = this.radarRequests.get(id);
+    if (!r || r.status !== expectedStatus) return false;
+    r.status = nextStatus;
+    if (nextStatus === "FULFILLED") {
+      r.fulfilled_post_id = fulfilledPostId;
+      r.fulfilled_at = at;
+    }
+    return true;
   }
 
   async upsertWebAnalyticsSnapshot(row: WebAnalyticsSnapshotRow) {

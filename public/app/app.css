@@ -312,7 +312,16 @@ button.publishnow:not(:disabled) { border-color: var(--ink); font-weight: 600; }
 .radar-reason { margin: 0; }
 .radar-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 2px; }
 .radar-link { min-height: 44px; display: inline-flex; align-items: center; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--accent); font-size: 13px; font-weight: 600; text-decoration: none; }
-.radar-jump { min-height: 44px; font-weight: 600; }
+.radar-jump, .radar-req-btn { min-height: 44px; font-weight: 600; }
+.radar-reqs { border-color: #cbd5e1; background: #f8fafc; }
+.radar-req-list { display: flex; flex-direction: column; gap: 8px; }
+.radar-req-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.radar-req-main { display: flex; flex-direction: column; gap: 4px; flex: 1 1 240px; min-width: 0; }
+.radar-req-title { font-size: 14px; line-height: 1.35; word-break: break-word; }
+.pill.radar-req-pending { background: #fff8e1; color: var(--warn); font-weight: 700; }
+.pill.radar-req-fulfilled { background: #e8f3ec; color: var(--ok); font-weight: 700; }
+.radar-inline-form { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; padding-top: 8px; border-top: 1px dashed var(--line); }
+.radar-note-input { min-height: 44px; width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--ink); font: inherit; font-size: 13px; }
 .radar-hist summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; justify-content: space-between; font-weight: 600; font-size: 13px; }
 
 /* ---- mobile single-column cascade overrides (must follow .queue/.stage & .ct-* rules) ---- */

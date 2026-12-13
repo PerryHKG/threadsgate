@@ -8,6 +8,8 @@ import type {
   HookRanking,
   InsightsSummary,
   PostOrigin,
+  RadarDraftRequestInput,
+  RadarDraftRequestView,
   RadarRunView,
   RadarTopic,
   WebAnalyticsView,
@@ -53,19 +55,43 @@ const RADAR_STATUS_LABEL: Record<RadarTopic["status"], string> = {
   skipped_dup: "Skipped",
 };
 
+const REQ_STATUS_LABEL: Record<RadarDraftRequestView["status"], string> = {
+  PENDING: "Queued for Studio",
+  FULFILLED: "Drafted",
+  CANCELLED: "Cancelled",
+};
+
 // ---------------------------------------------------------------- Radar tab
 
 export interface RadarViewCallbacks {
   brand: Brand | null;
   runs: RadarRunView[];
+  requests: RadarDraftRequestView[];
+  activeRequestKey: string | null;
+  customTopicOpen: boolean;
   busy: boolean;
   onOpenDraft(postId: string | null, candidateGroup: string | null): void;
+  onStartRequest(key: string | null): void;
+  onToggleCustomTopic(): void;
+  onSubmitDraftRequest(input: RadarDraftRequestInput): void;
+  onCancelDraftRequest(id: string): void;
   onRefresh(): void;
 }
 
 export function renderRadarView(cb: RadarViewCallbacks): HTMLElement {
   const tz = cb.brand?.timezone ?? "Asia/Hong_Kong";
+  const brandId = cb.brand?.id ?? "";
   const latest = cb.runs[0] ?? null;
+  const activeRequests = cb.requests.filter((r) => r.status !== "CANCELLED");
+  const pendingCount = cb.requests.filter((r) => r.status === "PENDING").length;
+
+  const findReqByTitle = (title: string): RadarDraftRequestView | undefined => {
+    const key = title.trim().toLowerCase();
+    return (
+      cb.requests.find((r) => r.status === "PENDING" && r.topic_title.trim().toLowerCase() === key) ??
+      cb.requests.find((r) => r.status === "FULFILLED" && r.topic_title.trim().toLowerCase() === key)
+    );
+  };
 
   const head = h(
     "div",
@@ -78,22 +104,157 @@ export function renderRadarView(cb: RadarViewCallbacks): HTMLElement {
         "p",
         { class: "muted small" },
         latest
-          ? `Latest scan ${fmtShortDate(latest.run_at, tz)}${latest.market ? ` · Market: ${latest.market}` : ""} · ${latest.topics.length} topic signal(s)`
-          : "Automated news & trend scans pushed by your ThreadsRadar agent appear here alongside generated Pick-1-of-N drafts.",
+          ? `Latest scan ${fmtShortDate(latest.run_at, tz)}${latest.market ? ` · Market: ${latest.market}` : ""} · ${latest.topics.length} topic signal(s)${pendingCount > 0 ? ` · ${pendingCount} queued for Studio` : ""}`
+          : "Automated news & trend scans pushed by your ThreadsRadar agent appear here. Tap + Request Draft on any topic to send it to Studio.",
       ),
     ),
     h(
-      "button",
-      { type: "button", class: "ghost insbtn", disabled: cb.busy, onclick: cb.onRefresh },
-      "↻ Reload Radar",
+      "div",
+      { class: "ct-head-btns" },
+      brandId &&
+        h(
+          "button",
+          { type: "button", class: "ghost insbtn", disabled: cb.busy, onclick: cb.onToggleCustomTopic },
+          cb.customTopicOpen ? "Close Custom" : "+ Custom Topic",
+        ),
+      h(
+        "button",
+        { type: "button", class: "ghost insbtn", disabled: cb.busy, onclick: cb.onRefresh },
+        "↻ Reload",
+      ),
     ),
   );
+
+  // ---- Optional "+ Custom Topic" inline form ----
+  let customTitleInput: HTMLInputElement | null = null;
+  let customNoteInput: HTMLInputElement | null = null;
+  const customForm =
+    cb.customTopicOpen && brandId
+      ? h(
+          "form",
+          {
+            class: "ct-card radar-custom-form",
+            onsubmit: (e: Event) => {
+              e.preventDefault();
+              const title = customTitleInput?.value.trim() ?? "";
+              if (!title) return;
+              cb.onSubmitDraftRequest({
+                brand_id: brandId,
+                topic_title: title,
+                human_note: customNoteInput?.value.trim() || null,
+              });
+            },
+          },
+          h("h3", { class: "ct-sub" }, "Queue Custom Topic for Studio"),
+          h(
+            "label",
+            { class: "ct-field" },
+            "Topic headline or news angle",
+            (customTitleInput = h("input", {
+              type: "text",
+              required: true,
+              maxlength: "200",
+              placeholder: "e.g. Q4 SaaS fee hike — hidden cost breakdown for teams",
+            }) as HTMLInputElement),
+          ),
+          h(
+            "label",
+            { class: "ct-field" },
+            "Optional Studio instruction (archetype, focus, URL)",
+            (customNoteInput = h("input", {
+              type: "text",
+              maxlength: "400",
+              placeholder: "e.g. Use Archetype E chat format + link /calculator",
+            }) as HTMLInputElement),
+          ),
+          h(
+            "div",
+            { class: "radar-actions" },
+            h("button", { type: "submit", class: "primary insbtn", disabled: cb.busy }, "Send to Studio Queue"),
+            h("button", { type: "button", class: "ghost insbtn", disabled: cb.busy, onclick: cb.onToggleCustomTopic }, "Cancel"),
+          ),
+        )
+      : null;
+
+  // ---- Human -> Studio Draft Requests Strip ----
+  const requestsStrip =
+    activeRequests.length > 0
+      ? h(
+          "section",
+          { class: "ct-card radar-reqs" },
+          h(
+            "div",
+            { class: "ct-head" },
+            h(
+              "div",
+              { class: "ct-head-text" },
+              h("h3", { class: "ct-sub" }, `Requested for Studio (${pendingCount} pending)`),
+              h(
+                "p",
+                { class: "muted small" },
+                "Prioritized automatically on the next ThreadsRadar × Studio v2.0 run via GET /api/agent/radar/requests.",
+              ),
+            ),
+          ),
+          h(
+            "div",
+            { class: "radar-req-list" },
+            ...activeRequests.slice(0, 10).map((req) =>
+              h(
+                "div",
+                { class: `radar-req-row st-${req.status.toLowerCase()}` },
+                h(
+                  "div",
+                  { class: "radar-req-main" },
+                  h(
+                    "div",
+                    { class: "radar-meta" },
+                    h("span", { class: `pill radar-req-${req.status.toLowerCase()}` }, REQ_STATUS_LABEL[req.status]),
+                    req.market && h("span", { class: "pill" }, req.market),
+                    h("span", { class: "muted small" }, fmtShortDate(req.requested_at, tz)),
+                  ),
+                  h("strong", { class: "radar-req-title" }, req.topic_title),
+                  req.human_note && h("p", { class: "muted small radar-reason" }, `Note: ${req.human_note}`),
+                ),
+                h(
+                  "div",
+                  { class: "radar-actions" },
+                  req.status === "PENDING" &&
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        class: "ghost insbtn",
+                        disabled: cb.busy,
+                        onclick: () => cb.onCancelDraftRequest(req.id),
+                      },
+                      "Cancel",
+                    ),
+                  req.status === "FULFILLED" &&
+                    req.fulfilled_post_id &&
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        class: "ghost radar-jump",
+                        onclick: () => cb.onOpenDraft(req.fulfilled_post_id, null),
+                      },
+                      "Open draft in Queue →",
+                    ),
+                ),
+              ),
+            ),
+          ),
+        )
+      : null;
 
   if (!latest) {
     return h(
       "main",
       { class: "ct-shell" },
       head,
+      customForm,
+      requestsStrip,
       h(
         "section",
         { class: "ct-card ct-empty" },
@@ -103,14 +264,19 @@ export function renderRadarView(cb: RadarViewCallbacks): HTMLElement {
           { class: "muted small" },
           "When your scheduled ThreadsRadar agent runs, it posts discovered topics to ",
           h("code", null, "POST /api/agent/radar/runs"),
-          " so you can inspect top topics, sources, and why each angle was drafted or skipped right here.",
+          " so you can inspect top topics, sources, and tap + Request Draft on any angle.",
         ),
       ),
     );
   }
 
-  const renderTopicCard = (t: RadarTopic, idx: number) => {
+  const renderTopicCard = (runId: string, t: RadarTopic, idx: number) => {
     const canJump = Boolean(t.post_id || t.candidate_group);
+    const existingReq = !canJump ? findReqByTitle(t.title) : undefined;
+    const reqKey = `${runId}:${idx}`;
+    const isPrompting = cb.activeRequestKey === reqKey;
+    let noteInput: HTMLInputElement | null = null;
+
     return h(
       "article",
       { class: `radar-item st-${t.status}` },
@@ -121,6 +287,7 @@ export function renderRadarView(cb: RadarViewCallbacks): HTMLElement {
         t.heat_score !== null && h("span", { class: "pill radar-heat" }, `Heat ${t.heat_score}`),
         t.market && h("span", { class: "pill" }, t.market),
         h("span", { class: `pill radar-st-${t.status}` }, RADAR_STATUS_LABEL[t.status]),
+        existingReq?.status === "PENDING" && h("span", { class: "pill radar-req-pending" }, "✓ Queued for Studio"),
         t.source_name && h("span", { class: "muted small radar-src" }, t.source_name),
       ),
       h("h3", { class: "radar-title" }, t.title),
@@ -145,7 +312,79 @@ export function renderRadarView(cb: RadarViewCallbacks): HTMLElement {
             },
             "Open draft in Queue →",
           ),
+        !canJump &&
+          existingReq?.status === "FULFILLED" &&
+          existingReq.fulfilled_post_id &&
+          h(
+            "button",
+            {
+              type: "button",
+              class: "ghost radar-jump",
+              onclick: () => cb.onOpenDraft(existingReq.fulfilled_post_id, null),
+            },
+            "Open draft in Queue →",
+          ),
+        !canJump &&
+          existingReq?.status === "PENDING" &&
+          h(
+            "button",
+            {
+              type: "button",
+              class: "ghost insbtn",
+              disabled: cb.busy,
+              onclick: () => cb.onCancelDraftRequest(existingReq.id),
+            },
+            "Cancel Request",
+          ),
+        !canJump &&
+          !existingReq &&
+          brandId &&
+          !isPrompting &&
+          h(
+            "button",
+            {
+              type: "button",
+              class: "primary radar-req-btn",
+              disabled: cb.busy,
+              onclick: () => cb.onStartRequest(reqKey),
+            },
+            "+ Request Draft",
+          ),
       ),
+      isPrompting &&
+        brandId &&
+        h(
+          "form",
+          {
+            class: "radar-inline-form",
+            onsubmit: (e: Event) => {
+              e.preventDefault();
+              cb.onSubmitDraftRequest({
+                brand_id: brandId,
+                radar_run_id: runId,
+                topic_title: t.title,
+                angle: t.angle,
+                market: t.market,
+                source_name: t.source_name,
+                source_url: t.source_url,
+                published_at: t.published_at,
+                human_note: noteInput?.value.trim() || null,
+              });
+            },
+          },
+          (noteInput = h("input", {
+            type: "text",
+            maxlength: "400",
+            class: "radar-note-input",
+            placeholder: "Optional note for Studio (e.g. Archetype E chat, focus on hidden fee delta)",
+          }) as HTMLInputElement),
+          h(
+            "div",
+            { class: "radar-actions" },
+            h("button", { type: "submit", class: "primary insbtn", disabled: cb.busy }, "Send to Studio Queue"),
+            h("button", { type: "button", class: "ghost insbtn", disabled: cb.busy, onclick: () => cb.onStartRequest(null) }, "Cancel"),
+          ),
+        ),
     );
   };
 
@@ -154,11 +393,13 @@ export function renderRadarView(cb: RadarViewCallbacks): HTMLElement {
     "main",
     { class: "ct-shell" },
     head,
+    customForm,
+    requestsStrip,
     h(
       "section",
       { class: "ct-card" },
       latest.summary && h("p", { class: "ct-summary" }, latest.summary),
-      h("div", { class: "radar-list" }, ...latest.topics.map(renderTopicCard)),
+      h("div", { class: "radar-list" }, ...latest.topics.map((t, i) => renderTopicCard(latest.id, t, i))),
     ),
     olderRuns.length > 0 &&
       h(
@@ -176,7 +417,7 @@ export function renderRadarView(cb: RadarViewCallbacks): HTMLElement {
               h("span", { class: "muted small" }, `${run.topics.length} topic(s)`),
             ),
             run.summary && h("p", { class: "muted small" }, run.summary),
-            h("div", { class: "radar-list" }, ...run.topics.map(renderTopicCard)),
+            h("div", { class: "radar-list" }, ...run.topics.map((t, i) => renderTopicCard(run.id, t, i))),
           ),
         ),
       ),

@@ -18,6 +18,8 @@ import {
   type InsightsSummary,
   type Post,
   type PostInsights,
+  type RadarDraftRequestInput,
+  type RadarDraftRequestView,
   type RadarRunView,
   type WebAnalyticsView,
 } from "./api";
@@ -49,6 +51,9 @@ interface State {
   brand: Brand | null;
   insights: InsightsSummary | null;
   radarRuns: RadarRunView[];
+  radarRequests: RadarDraftRequestView[];
+  radarRequestKey: string | null;
+  customTopicOpen: boolean;
   webAnalytics: WebAnalyticsView | null;
   analyticsFilter: AnalyticsOriginFilter;
   webConfigOpen: boolean;
@@ -88,6 +93,9 @@ const state: State = {
   brand: null,
   insights: null,
   radarRuns: [],
+  radarRequests: [],
+  radarRequestKey: null,
+  customTopicOpen: false,
   webAnalytics: null,
   analyticsFilter: "all",
   webConfigOpen: false,
@@ -309,11 +317,30 @@ async function refreshInsightsSummary(): Promise<void> {
 
 async function refreshRadar(): Promise<void> {
   if (!state.brand) return;
-  try {
-    state.radarRuns = await state.api.radarRuns(state.brand.id, 15);
-  } catch {
-    state.radarRuns = [];
-  }
+  const [runs, reqs] = await Promise.all([
+    state.api.radarRuns(state.brand.id, 15).catch(() => [] as RadarRunView[]),
+    state.api.radarRequests(state.brand.id, 30).catch(() => [] as RadarDraftRequestView[]),
+  ]);
+  state.radarRuns = runs;
+  state.radarRequests = reqs;
+}
+
+async function submitDraftRequest(input: RadarDraftRequestInput): Promise<void> {
+  await run("Request Studio draft", async () => {
+    await state.api.requestRadarDraft(input);
+    state.radarRequestKey = null;
+    state.customTopicOpen = false;
+    await refreshRadar();
+    toast("Queued topic for ThreadsRadar × Studio — prioritized on next run");
+  });
+}
+
+async function cancelDraftRequest(id: string): Promise<void> {
+  await run("Cancel draft request", async () => {
+    await state.api.cancelRadarDraftRequest(id);
+    await refreshRadar();
+    toast("Draft request cancelled");
+  });
 }
 
 async function refreshWebSnapshot(): Promise<void> {
@@ -471,6 +498,9 @@ async function switchBrand(brandId: string, initialWeek?: string | null): Promis
   state.lightbox = null;
   state.insights = null;
   state.radarRuns = [];
+  state.radarRequests = [];
+  state.radarRequestKey = null;
+  state.customTopicOpen = false;
   state.webAnalytics = null;
   state.webConfigOpen = false;
   state.brand = await state.api.brand(brandId);
@@ -1870,8 +1900,21 @@ function render(): void {
       ? renderRadarView({
           brand: state.brand,
           runs: state.radarRuns,
+          requests: state.radarRequests,
+          activeRequestKey: state.radarRequestKey,
+          customTopicOpen: state.customTopicOpen,
           busy: state.busy,
           onOpenDraft: (postId, candidateGroup) => void jumpToManagedPost(postId, candidateGroup),
+          onStartRequest: (key) => {
+            state.radarRequestKey = key;
+            render();
+          },
+          onToggleCustomTopic: () => {
+            state.customTopicOpen = !state.customTopicOpen;
+            render();
+          },
+          onSubmitDraftRequest: (input) => void submitDraftRequest(input),
+          onCancelDraftRequest: (id) => void cancelDraftRequest(id),
           onRefresh: () => void run("Reload Radar", refreshRadar),
         })
       : state.tab === "analytics"

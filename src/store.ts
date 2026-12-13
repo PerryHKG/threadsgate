@@ -135,6 +135,26 @@ export interface RadarRunRow {
   created_at: string;
 }
 
+export type RadarDraftRequestStatus = "PENDING" | "FULFILLED" | "CANCELLED";
+
+export interface RadarDraftRequestRow {
+  id: string;
+  brand_id: string;
+  radar_run_id: string | null;
+  topic_title: string;
+  angle: string;
+  market: string | null;
+  source_name: string | null;
+  source_url: string | null;
+  published_at: string | null;
+  human_note: string | null;
+  status: RadarDraftRequestStatus;
+  requested_by: string;
+  requested_at: string;
+  fulfilled_post_id: string | null;
+  fulfilled_at: string | null;
+}
+
 export interface WebAnalyticsSnapshotRow {
   brand_id: string;
   window_days: number;
@@ -210,6 +230,17 @@ export interface Store {
 
   insertRadarRun(row: RadarRunRow): Promise<void>;
   listRadarRuns(brandId: string, limit: number): Promise<RadarRunRow[]>;
+
+  insertRadarDraftRequest(row: RadarDraftRequestRow): Promise<void>;
+  getRadarDraftRequest(id: string): Promise<RadarDraftRequestRow | null>;
+  listRadarDraftRequests(brandId: string, status: RadarDraftRequestStatus | null, limit: number): Promise<RadarDraftRequestRow[]>;
+  updateRadarDraftRequestStatus(
+    id: string,
+    expectedStatus: RadarDraftRequestStatus,
+    nextStatus: RadarDraftRequestStatus,
+    fulfilledPostId: string | null,
+    at: string,
+  ): Promise<boolean>;
 
   upsertWebAnalyticsSnapshot(row: WebAnalyticsSnapshotRow): Promise<void>;
   getWebAnalyticsSnapshot(brandId: string, windowDays: number): Promise<WebAnalyticsSnapshotRow | null>;
@@ -659,6 +690,90 @@ export class D1Store implements Store {
       .bind(brandId, limit)
       .all<RadarRunRow>();
     return r.results;
+  }
+
+  async insertRadarDraftRequest(row: RadarDraftRequestRow): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO radar_draft_requests (
+           id, brand_id, radar_run_id, topic_title, angle, market, source_name,
+           source_url, published_at, human_note, status, requested_by, requested_at,
+           fulfilled_post_id, fulfilled_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        row.id,
+        row.brand_id,
+        row.radar_run_id,
+        row.topic_title,
+        row.angle,
+        row.market,
+        row.source_name,
+        row.source_url,
+        row.published_at,
+        row.human_note,
+        row.status,
+        row.requested_by,
+        row.requested_at,
+        row.fulfilled_post_id,
+        row.fulfilled_at,
+      )
+      .run();
+  }
+
+  async getRadarDraftRequest(id: string): Promise<RadarDraftRequestRow | null> {
+    return this.db.prepare("SELECT * FROM radar_draft_requests WHERE id = ?").bind(id).first<RadarDraftRequestRow>();
+  }
+
+  async listRadarDraftRequests(brandId: string, status: RadarDraftRequestStatus | null, limit: number): Promise<RadarDraftRequestRow[]> {
+    if (status) {
+      const r = await this.db
+        .prepare(
+          `SELECT * FROM radar_draft_requests
+           WHERE brand_id = ? AND status = ?
+           ORDER BY requested_at DESC, id DESC LIMIT ?`,
+        )
+        .bind(brandId, status, limit)
+        .all<RadarDraftRequestRow>();
+      return r.results;
+    }
+    const r = await this.db
+      .prepare(
+        `SELECT * FROM radar_draft_requests
+         WHERE brand_id = ?
+         ORDER BY requested_at DESC, id DESC LIMIT ?`,
+      )
+      .bind(brandId, limit)
+      .all<RadarDraftRequestRow>();
+    return r.results;
+  }
+
+  async updateRadarDraftRequestStatus(
+    id: string,
+    expectedStatus: RadarDraftRequestStatus,
+    nextStatus: RadarDraftRequestStatus,
+    fulfilledPostId: string | null,
+    at: string,
+  ): Promise<boolean> {
+    const r =
+      nextStatus === "FULFILLED"
+        ? await this.db
+            .prepare(
+              `UPDATE radar_draft_requests
+               SET status = ?, fulfilled_post_id = ?, fulfilled_at = ?
+               WHERE id = ? AND status = ?`,
+            )
+            .bind(nextStatus, fulfilledPostId, at, id, expectedStatus)
+            .run()
+        : await this.db
+            .prepare(
+              `UPDATE radar_draft_requests
+               SET status = ?
+               WHERE id = ? AND status = ?`,
+            )
+            .bind(nextStatus, id, expectedStatus)
+            .run();
+    return (r.meta?.changes ?? 0) > 0;
   }
 
   async upsertWebAnalyticsSnapshot(row: WebAnalyticsSnapshotRow): Promise<void> {

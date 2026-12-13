@@ -14,6 +14,55 @@ import { ACME_DEMO_POLICY, ATELIER_DEMO_POLICY, demoPosts } from "./demo-data";
 export type { BrandSummary };
 export type Status = "DRAFT" | "APPROVED" | "PUBLISHING" | "PUBLISHED" | "FAILED" | "RECONCILE_MISMATCH" | "REVOKED";
 
+export interface PostInsights {
+  media_id: string;
+  views: number | null;
+  likes: number | null;
+  replies: number | null;
+  reposts: number | null;
+  quotes: number | null;
+  shares: number | null;
+  fetched_at: string;
+  error?: string | null;
+}
+
+export interface HookRanking {
+  post_id: string;
+  scheduled_at: string;
+  topic_tag: string | null;
+  hook: string;
+  permalink: string | null;
+  score: number;
+  engagement_rate: number | null;
+  metrics: PostInsights;
+}
+
+export interface TopicPerformance {
+  topic_tag: string;
+  posts: number;
+  total_views: number;
+  total_engagements: number;
+  avg_score: number;
+}
+
+export interface InsightsSummary {
+  brand_id: string;
+  days: number;
+  published_posts: number;
+  synced_posts: number;
+  last_synced_at: string | null;
+  totals: {
+    views: number;
+    likes: number;
+    replies: number;
+    reposts: number;
+    quotes: number;
+    shares: number;
+  };
+  top_hooks: HookRanking[];
+  by_topic: TopicPerformance[];
+}
+
 export interface Post {
   id: string;
   brand_id: string;
@@ -33,6 +82,7 @@ export interface Post {
   attempt_count: number;
   last_error: string | null;
   published: { segment: number; media_id: string; permalink: string | null; match: boolean }[];
+  insights: PostInsights | null;
   updated_at: string;
 }
 
@@ -100,6 +150,9 @@ export interface Api {
   brands(): Promise<BrandSummary[]>;
   brand(id: string): Promise<Brand>;
   posts(brandId: string, from: string, to: string): Promise<Post[]>;
+  insights(brandId: string, days?: number): Promise<InsightsSummary>;
+  refreshPostInsights(id: string): Promise<Post>;
+  refreshBrandInsights(brandId: string, days?: number): Promise<{ synced: number; skipped?: number; failed: number; summary: InsightsSummary }>;
   patch(id: string, p: Patch): Promise<Post>;
   approve(id: string, sha: string): Promise<Post>;
   revoke(id: string): Promise<Post>;
@@ -137,6 +190,20 @@ export class HttpApi implements Api {
   posts(brandId: string, from: string, to: string) {
     const q = new URLSearchParams({ brand: brandId, from, to });
     return this.call<Post[]>(`/api/human/posts?${q}`);
+  }
+  insights(brandId: string, days = 30) {
+    const q = new URLSearchParams({ brand: brandId, days: String(days) });
+    return this.call<InsightsSummary>(`/api/human/insights?${q}`);
+  }
+  refreshPostInsights(id: string) {
+    return this.call<Post>(`/api/human/posts/${encodeURIComponent(id)}/insights/refresh`, { method: "POST", body: "{}" });
+  }
+  refreshBrandInsights(brandId: string, days = 30) {
+    const q = new URLSearchParams({ days: String(days) });
+    return this.call<{ synced: number; skipped?: number; failed: number; summary: InsightsSummary }>(
+      `/api/human/brands/${encodeURIComponent(brandId)}/insights/refresh?${q}`,
+      { method: "POST", body: "{}" },
+    );
   }
   patch(id: string, p: Patch) {
     return this.call<Post>(`/api/human/posts/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(p) });
@@ -416,9 +483,106 @@ export class DemoApi implements Api {
     p.status = "PUBLISHED";
     p.attempt_count += 1;
     p.published = p.segments.map((_, i) => ({ segment: i, media_id: `demo-${p.id}-${i}`, permalink: null, match: true }));
+    p.insights = { media_id: `demo-${p.id}-0`, views: 142, likes: 9, replies: 3, reposts: 2, quotes: 1, shares: 4, fetched_at: at, error: null };
     p.updated_at = at;
     this.audit_(p, "publish.done", { simulated: true });
     return { outcome: { post_id: p.id, result: "PUBLISHED" }, post: this.clone(p) };
+  }
+  async insights(brandId: string, days = 30): Promise<InsightsSummary> {
+    await this.ready;
+    const published = [...this.store.values()].filter(
+      (p) => p.brand_id === brandId && (p.status === "PUBLISHED" || p.status === "RECONCILE_MISMATCH"),
+    );
+    const totals = { views: 0, likes: 0, replies: 0, reposts: 0, quotes: 0, shares: 0 };
+    const topHooks: HookRanking[] = [];
+    const topicAgg = new Map<string, { posts: number; views: number; engagements: number; scoreSum: number }>();
+    let synced = 0;
+    let lastSynced: string | null = null;
+    for (const p of published) {
+      const m = p.insights;
+      if (!m) continue;
+      synced++;
+      if (!lastSynced || m.fetched_at > lastSynced) lastSynced = m.fetched_at;
+      const views = m.views ?? 0;
+      const likes = m.likes ?? 0;
+      const replies = m.replies ?? 0;
+      const reposts = m.reposts ?? 0;
+      const quotes = m.quotes ?? 0;
+      const shares = m.shares ?? 0;
+      const engagements = likes + replies + reposts + quotes + shares;
+      totals.views += views;
+      totals.likes += likes;
+      totals.replies += replies;
+      totals.reposts += reposts;
+      totals.quotes += quotes;
+      totals.shares += shares;
+      const score = Math.round((replies * 4 + reposts * 3 + quotes * 3 + shares * 3 + likes + views * 0.02) * 10) / 10;
+      const hook = (p.segments[0]?.text ?? "").split("\n").find((l) => l.trim())?.trim().slice(0, 180) ?? "";
+      topHooks.push({
+        post_id: p.id,
+        scheduled_at: p.scheduled_at,
+        topic_tag: p.topic_tag,
+        hook,
+        permalink: p.published[0]?.permalink ?? null,
+        score,
+        engagement_rate: views > 0 ? Math.round((engagements / views) * 10000) / 10000 : null,
+        metrics: { ...m },
+      });
+      const tk = p.topic_tag ?? "(untagged)";
+      const cur = topicAgg.get(tk) ?? { posts: 0, views: 0, engagements: 0, scoreSum: 0 };
+      cur.posts += 1;
+      cur.views += views;
+      cur.engagements += engagements;
+      cur.scoreSum += score;
+      topicAgg.set(tk, cur);
+    }
+    topHooks.sort((a, b) => b.score - a.score);
+    const byTopic: TopicPerformance[] = [...topicAgg.entries()].map(([topic_tag, v]) => ({
+      topic_tag,
+      posts: v.posts,
+      total_views: v.views,
+      total_engagements: v.engagements,
+      avg_score: Math.round((v.scoreSum / v.posts) * 10) / 10,
+    }));
+    return {
+      brand_id: brandId,
+      days,
+      published_posts: published.length,
+      synced_posts: synced,
+      last_synced_at: lastSynced,
+      totals,
+      top_hooks: topHooks.slice(0, 10),
+      by_topic: byTopic,
+    };
+  }
+  async refreshPostInsights(id: string): Promise<Post> {
+    const p = await this.get(id);
+    if (p.status !== "PUBLISHED" && p.status !== "RECONCILE_MISMATCH") {
+      throw new ApiError(409, "NOT_PUBLISHED", "insights are only available for published posts");
+    }
+    const at = new Date().toISOString();
+    const cur = p.insights ?? { media_id: p.published[0]?.media_id ?? `demo-${p.id}-0`, views: 240, likes: 12, replies: 4, reposts: 2, quotes: 1, shares: 5, fetched_at: at, error: null };
+    p.insights = {
+      ...cur,
+      views: (cur.views ?? 0) + 45,
+      likes: (cur.likes ?? 0) + 3,
+      replies: (cur.replies ?? 0) + 1,
+      fetched_at: at,
+      error: null,
+    };
+    this.audit_(p, "insights.synced", { simulated: true, views: p.insights.views, replies: p.insights.replies });
+    return this.clone(p);
+  }
+  async refreshBrandInsights(brandId: string, days = 30) {
+    await this.ready;
+    let synced = 0;
+    for (const p of this.store.values()) {
+      if (p.brand_id === brandId && (p.status === "PUBLISHED" || p.status === "RECONCILE_MISMATCH")) {
+        await this.refreshPostInsights(p.id);
+        synced++;
+      }
+    }
+    return { synced, skipped: 0, failed: 0, summary: await this.insights(brandId, days) };
   }
   async audit(id: string) {
     await this.ready;

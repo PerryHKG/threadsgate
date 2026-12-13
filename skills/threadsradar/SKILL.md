@@ -21,7 +21,7 @@ Required environment variables for live push:
 
 ---
 
-## Step 1 — Load Brand Radar Config, Policy & Content Ledger
+## Step 1 — Load Brand Radar Config, Policy, Content Ledger & Recent Insights
 
 Read the target brand's radar files (typically stored in the operator's private repository):
 1. `RADAR_CONFIG.json`:
@@ -30,6 +30,14 @@ Read the target brand's radar files (typically stored in the operator's private 
    - `rss_queries`, `search_focus`, `calculator_command` (optional deterministic CLI), `landing_pages`, `utm_campaign` (`"threadsradar"`)
 2. `BRAND_POLICY.json` (or `AGENTS.md` `threads` block): slots, IANA timezone, `primary_post_max_links`, `reply_link_allowed_domains`, `forbidden_link_domains`, `banned_terms`.
 3. `CONTENT_LEDGER.md`: inspect **Retired / Already Published Topics** and recent active batches so no angle or headline is repeated.
+4. **Live Performance Feedback (`GET /api/agent/insights` or throttled `POST /api/agent/insights/sync`)**:
+   Query recent 30-day official Threads performance from `threadsgate` before drafting:
+   ```bash
+   curl -fsSL -X POST "$THREADSGATE_URL/api/agent/insights/sync?brand=<brand_id>&days=30" \
+     -H "Authorization: Bearer $THREADSGATE_AGENT_API_KEY"
+   ```
+   *(Falls back gracefully to `GET /api/agent/insights?brand=<brand_id>&days=30` if a brand is not yet connected. 15-minute server throttle prevents redundant Meta calls.)*
+   Inspect `summary.top_hooks` and `summary.by_topic`: double down on the hook structures and topic tags generating the highest replies/reposts/shares per view while avoiding patterns that stalled.
 
 Determine the target `(local_date, slot)` and deterministic identifiers:
 - `candidate_group`: `radar-<local_date>-<slot_compact>` (e.g. `radar-2026-12-14-0830`)

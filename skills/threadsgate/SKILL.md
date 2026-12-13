@@ -10,7 +10,7 @@ Use this skill whenever an operator asks you to draft, stage, or update Threads 
 ## Separation-of-Duties Contract
 
 You act strictly as the **Maker** (`Authorization: Bearer $THREADSGATE_AGENT_KEY`):
-- **Allowed**: sanitize local images, upload content-addressed media (`PUT /api/agent/media`), propose brand policy snapshots, submit draft batches (`POST /api/agent/batches`), and edit `DRAFT` posts (`PATCH /api/agent/posts/:id`).
+- **Allowed**: sanitize local images, upload content-addressed media (`PUT /api/agent/media`), propose brand policy snapshots, submit draft batches (`POST /api/agent/batches`), edit `DRAFT` posts (`PATCH /api/agent/posts/:id`), and read 30-day post performance (`GET /api/agent/insights?brand=<id>&days=30` or throttled `POST /api/agent/insights/sync?brand=<id>`).
 - **Forbidden by server**: you cannot approve, revoke, reopen, connect OAuth accounts, or promote policy changes. A human **Checker** reviews the rendered mobile layout in `/app/` and signs the exact `content_sha256`.
 
 Required environment variables:

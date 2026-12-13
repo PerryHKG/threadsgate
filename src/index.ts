@@ -29,6 +29,7 @@ import {
   type PostDeps,
 } from "./services/posts";
 import { publishDue, type PublisherDeps } from "./services/publisher";
+import { buildInsightsSummary, syncBrandInsights, syncPostInsights, syncRecentInsights, type InsightsDeps } from "./services/insights";
 import { buildAuthorizeUrl, completeOAuth, refreshTokens, tokenDecryptor } from "./services/accounts";
 
 const MAX_JSON_BYTES = 1024 * 1024;
@@ -76,6 +77,15 @@ function publisherDeps(env: Env, store: Store): PublisherDeps {
   };
 }
 
+function insightsDeps(env: Env, store: Store): InsightsDeps {
+  return {
+    store,
+    threads: threadsClient(env),
+    decryptToken: tokenDecryptor(env.TOKEN_ENC_KEY),
+    now: () => new Date(),
+  };
+}
+
 function postDeps(env: Env, store: Store): PostDeps {
   return {
     store,
@@ -90,6 +100,14 @@ function range(url: URL): { from: string; to: string } {
   const to = url.searchParams.get("to") ?? new Date(now + 14 * 24 * 3600_000).toISOString();
   if (Number.isNaN(Date.parse(from)) || Number.isNaN(Date.parse(to))) throw new HttpError(400, "BAD_RANGE", "from/to must be ISO-8601");
   return { from: new Date(from).toISOString(), to: new Date(to).toISOString() };
+}
+
+function daysParam(url: URL): number {
+  const raw = url.searchParams.get("days");
+  if (!raw) return 30;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 1 || n > 90) throw new HttpError(400, "BAD_DAYS", "days must be between 1 and 90");
+  return Math.round(n);
 }
 
 function uiContentType(pathname: string): string | null {
@@ -156,7 +174,7 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
 
   const store = new D1Store(env.DB);
   const deps = postDeps(env, store);
-  const postId = /^\/api\/(?:agent|human)\/posts\/([\w-]+)(?:\/(approve|revoke|reopen|audit|publish-now))?$/.exec(pathname);
+  const postId = /^\/api\/(?:agent|human)\/posts\/([\w-]+)(?:\/(approve|revoke|reopen|audit|publish-now|insights\/refresh))?$/.exec(pathname);
 
   // ---------- Maker (agent) ----------
   if (zone === "agent") {
@@ -171,6 +189,18 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
     if (method === "GET" && pathname === "/api/agent/posts") {
       const { from, to } = range(url);
       return json((await store.listPosts(requireBrand(url), from, to)).map(presentPost));
+    }
+    if (method === "GET" && pathname === "/api/agent/insights") {
+      return json(await buildInsightsSummary(store, requireBrand(url), daysParam(url), new Date()));
+    }
+    if (method === "POST" && pathname === "/api/agent/insights/sync") {
+      const r = await syncBrandInsights(insightsDeps(env, store), requireBrand(url), {
+        days: daysParam(url),
+        limit: 20,
+        minAgeMs: 15 * 60_000,
+      });
+      log("info", "insights_agent_sync", { brand_id: requireBrand(url), synced: r.synced, skipped: r.skipped, failed: r.failed });
+      return json(r);
     }
     if (postId && !postId[2]) {
       if (method === "GET") {
@@ -214,6 +244,19 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
     const fn = policyAction[2] === "ack" ? ackPolicy : rejectPolicy;
     return json(await fn(deps, human, policyAction[1] as string, await readJson(req)));
   }
+  const brandInsightsRefresh = /^\/api\/human\/brands\/([\w-]+)\/insights\/refresh$/.exec(pathname);
+  if (brandInsightsRefresh && method === "POST") {
+    const r = await syncBrandInsights(insightsDeps(env, store), brandInsightsRefresh[1] as string, {
+      days: daysParam(url),
+      limit: 20,
+      actor: human.email,
+    });
+    log("info", "insights_brand_sync", { brand_id: brandInsightsRefresh[1], actor: human.email, synced: r.synced, failed: r.failed });
+    return json(r);
+  }
+  if (method === "GET" && pathname === "/api/human/insights") {
+    return json(await buildInsightsSummary(store, requireBrand(url), daysParam(url), new Date()));
+  }
   if (method === "GET" && pathname === "/api/human/posts") {
     const { from, to } = range(url);
     return json((await store.listPosts(requireBrand(url), from, to)).map(presentPost));
@@ -233,6 +276,11 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
       const r = await publishNowPost(deps, publisherDeps(env, store), human, id, await readJson(req));
       log("info", "publish_now", { post_id: id, actor: human.email, outcome: r.outcome });
       return json({ outcome: r.outcome, post: presentPost(r.post) });
+    }
+    if (action === "insights/refresh" && method === "POST") {
+      const updated = await syncPostInsights(insightsDeps(env, store), id, human.email);
+      log("info", "insights_post_sync", { post_id: id, actor: human.email });
+      return json(presentPost(updated));
     }
     if (action === "audit" && method === "GET") return json(await store.listAudit(id));
   }
@@ -294,13 +342,20 @@ export default {
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     const store = new D1Store(env.DB);
     const threads = threadsClient(env);
+    const now = new Date();
     if (controller.cron === "17 3 * * *") {
       ctx.waitUntil(
-        refreshTokens({ store, threads, encKey: env.TOKEN_ENC_KEY, now: new Date() }).then((r) => log("info", "token_refresh", r)),
+        Promise.all([
+          refreshTokens({ store, threads, encKey: env.TOKEN_ENC_KEY, now }).then((r) => log("info", "token_refresh", r)),
+          syncRecentInsights(insightsDeps(env, store), { days: 30, limit: 25 }).then((r) => log("info", "insights_daily_sync", r)),
+        ]),
       );
       return;
     }
     const outcomes = await publishDue(publisherDeps(env, store));
     if (outcomes.length > 0) log("info", "publish_run", { outcomes });
+    if (now.getUTCMinutes() === 0 && now.getUTCHours() % 6 === 0) {
+      ctx.waitUntil(syncRecentInsights(insightsDeps(env, store), { days: 30, limit: 20 }).then((r) => log("info", "insights_periodic_sync", r)));
+    }
   },
 } satisfies ExportedHandler<Env>;

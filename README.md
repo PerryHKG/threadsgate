@@ -42,6 +42,7 @@ AI coding and writing agents can draft a week of Threads posts in thirty seconds
 - **Cross-Timezone Schedule Picker:** reschedule any post from the review panel in the brand's local IANA timezone alongside live **London (`LDN`)** and **New York (`NYC`)** reference clocks. Any schedule or text edit automatically voids prior approval and logs an audit entry.
 - **Zero-Metadata Media Gate & 1-Tap Screen-Cap Re-baker:** uploads carrying EXIF, XMP, IPTC, Display-P3 `APP2` ICC profiles, or C2PA (`APP11` / JUMBF) provenance chunks are rejected at ingest. Reviewers can re-bake any slide in-browser (`📱 Screen-Cap Bake` / `stripJpegMetadataSegments()`) or batch-sanitize upstream via `python3 scripts/strip_exif.py --screencap`.
 - **Pick-1-of-N Candidate Groups & Stale-Draft Auto-Collapse:** upstream topic radars can submit `N` competing options for the same slot under a shared `candidate_group` (each with a non-published `reviewer_note` citing news sources and model inputs). Reviewers flip between `Option A / B / C` side by side; approving or publishing one automatically revokes the remaining `DRAFT` siblings (`post.sibling_revoked`), and unreviewed drafts `> 2h` past their slot auto-collapse out of the active queue.
+- **Official Threads Insights Scoreboard & Top Hooks Feedback Loop:** automatically polls Meta's official `GET /{media_id}/insights` API (`threads_manage_insights`) for `PUBLISHED` posts (`views`, `likes`, `replies`, `reposts`, `quotes`, `shares`), renders tabular-numerals metric badges and a collapsible 30-day Top Hooks scoreboard inside `/app/` and `/demo/`, and exports ranked hooks (`GET /api/agent/insights`) so upstream agents like `ThreadsRadar` continuously learn from real engagement.
 - **Drop-In Agent Skills (`threadsgate` + `ThreadsRadar`):** includes [`skills/threadsgate/SKILL.md`](skills/threadsgate/SKILL.md) for batch drafting and [`skills/threadsradar/SKILL.md`](skills/threadsradar/SKILL.md) ([automation template](skills/threadsradar/automation-template.md)) for scheduled daily 7-day news scouting into `Pick 1 of 3` candidate groups—all without handing the agent approval or OAuth credentials.
 
 ---
@@ -50,11 +51,11 @@ AI coding and writing agents can draft a week of Threads posts in thirty seconds
 
 ```mermaid
 flowchart LR
-  A["AI Agent (Maker)"] -- "Bearer key: PUT /media + POST /batches" --> W["threadsgate Worker"]
+  A["AI Agent (Maker)"] -- "Bearer key: PUT /media + POST /batches + GET /insights" --> W["threadsgate Worker"]
   H["Human (Checker)"] -- "Cloudflare Access JWT: review / reschedule / approve" --> W
   W --> D[("D1: brands, posts, audit_log")]
   W --> R[("R2: content-addressed media")]
-  C["Cron every 5 min"] --> W
+  C["Cron every 5 min + 6h Insights sync"] --> W
   W -- "official Graph API" --> T["graph.threads.com"]
   T -- "fetches clean images" --> M["/media/sha256.ext"]
   M --> R
@@ -113,6 +114,7 @@ sequenceDiagram
 | **Stale-slot circuit breaker & local-day cap** — slots `> 2h` late never auto-fire; daily cap enforced in brand's IANA timezone | [`src/services/publisher.ts`](src/services/publisher.ts) |
 | **Human-only "Publish now"** — hash-bound, skips only the wait: runs the same `publishOne` gates, claim, and read-back as the cron, so the scheduler can never post the row twice | `publishNowPost` in [`src/services/posts.ts`](src/services/posts.ts), `publishOne` in [`src/services/publisher.ts`](src/services/publisher.ts) |
 | **Pick-1-of-N sibling dismissal (`candidate_group`)** — approving or publishing one candidate option atomically revokes remaining `DRAFT` siblings with `post.sibling_revoked` audit entries; `reviewer_note` citations never alter `canonicalPostHash` | `dismissCandidateSiblings` in [`src/services/posts.ts`](src/services/posts.ts), [`migrations/0003_candidate_group.sql`](migrations/0003_candidate_group.sql) |
+| **Official Insights feedback loop** — read-only Meta `GET /{media_id}/insights` polling with graceful metric fallback, 15-min agent sync throttle, and Top Hooks ranking | [`src/services/insights.ts`](src/services/insights.ts), [`migrations/0004_post_insights.sql`](migrations/0004_post_insights.sql) |
 | **Zero-metadata media gate** — rejects PNG/JPEG/WebP carrying EXIF, XMP, IPTC, ICC, or C2PA markers | [`src/core/media.ts`](src/core/media.ts), [`scripts/strip_exif.py`](scripts/strip_exif.py) |
 | **Encrypted credentials & signed OAuth state** — AES-GCM encrypted tokens at rest (`TOKEN_ENC_KEY`) with weekly auto-refresh; 10-min HMAC `state` | [`src/services/accounts.ts`](src/services/accounts.ts), [`src/lib/crypto.ts`](src/lib/crypto.ts) |
 | **100% parameterized SQL & DOM-only UI** — `.prepare().bind()` across all D1 queries; zero dynamic `innerHTML` | [`src/store.ts`](src/store.ts), [`src/ui/dom.ts`](src/ui/dom.ts) |
@@ -170,8 +172,8 @@ curl -fsSL -X POST "$THREADSGATE_URL/api/agent/batches" \
 
 | Zone | Authentication | Endpoints |
 | :--- | :--- | :--- |
-| **Agent (Maker)** | `Authorization: Bearer $AGENT_API_KEY` | `PUT /api/agent/brands`, `PUT /api/agent/media`, `POST /api/agent/batches`, `GET /api/agent/posts?brand=`, `GET` & `PATCH /api/agent/posts/:id` (`DRAFT` only) |
-| **Human (Checker)** | Cloudflare Access JWT + `APPROVER_EMAILS` | `GET /api/human/me`, `GET /api/human/brands/list`, `GET /api/human/brands?brand=`, `GET /api/human/posts?brand=`, `GET` & `PATCH /api/human/posts/:id`, `PUT /api/human/media`, `POST .../approve` `{content_sha256}`, `POST .../revoke`, `POST .../reopen`, `POST .../publish-now` `{content_sha256}`, `GET .../audit`, `POST /api/human/brands/:id/policy/ack`, `POST .../policy/reject`, `GET /oauth/start?brand=` |
+| **Agent (Maker)** | `Authorization: Bearer $AGENT_API_KEY` | `PUT /api/agent/brands`, `PUT /api/agent/media`, `POST /api/agent/batches`, `GET /api/agent/posts?brand=`, `GET /api/agent/insights?brand=&days=30`, `POST /api/agent/insights/sync?brand=`, `GET` & `PATCH /api/agent/posts/:id` (`DRAFT` only) |
+| **Human (Checker)** | Cloudflare Access JWT + `APPROVER_EMAILS` | `GET /api/human/me`, `GET /api/human/brands/list`, `GET /api/human/brands?brand=`, `GET /api/human/posts?brand=`, `GET /api/human/insights?brand=&days=30`, `POST /api/human/brands/:id/insights/refresh`, `POST /api/human/posts/:id/insights/refresh`, `GET` & `PATCH /api/human/posts/:id`, `PUT /api/human/media`, `POST .../approve` `{content_sha256}`, `POST .../revoke`, `POST .../reopen`, `POST .../publish-now` `{content_sha256}`, `GET .../audit`, `POST /api/human/brands/:id/policy/ack`, `POST .../policy/reject`, `GET /oauth/start?brand=` |
 | **Public** | None | `GET /media/:sha256.:ext` (`GET` & `HEAD`), `GET /demo/` (in-browser sandbox, zero server data), `GET /healthz` |
 
 `POST /api/human/posts/:id/publish-now` releases a post immediately instead of waiting for its slot. It accepts `APPROVED` posts whose approved hash equals `content_sha256`, or `DRAFT` posts with zero P0 findings (approved and published in one step, audited as `post.approved` + `post.publish_now`). Any other status returns `409 NOT_PUBLISHABLE`. The response is `{ outcome, post }`, where `outcome.result` is `PUBLISHED`, `RECONCILE_MISMATCH`, `FAILED`, `RETRY`, or `SKIPPED` (the scheduler claimed the row first).

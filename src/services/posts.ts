@@ -11,6 +11,7 @@ import { isOnSlot, slotToUtcIso } from "../core/schedule";
 import { normalizeNewlines } from "../core/text";
 import type { Principal } from "../lib/auth";
 import type { BrandRow, PostRow, Store } from "../store";
+import { parseStoredInsights } from "./insights";
 import { dailyCapStatus, publishOne, type PublishOutcome, type PublisherDeps } from "./publisher";
 
 export class HttpError extends Error {
@@ -583,6 +584,7 @@ export function presentPost(p: PostRow) {
     attempt_count: p.attempt_count,
     last_error: p.last_error,
     published: JSON.parse(p.published_json) as unknown[],
+    insights: parseStoredInsights(p.insights_json),
     updated_at: p.updated_at,
   };
 }

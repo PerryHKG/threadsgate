@@ -28,6 +28,14 @@ interface SamplePost {
   topic?: string;
   candidate_group?: string;
   reviewer_note?: string;
+  insights?: {
+    views: number;
+    likes: number;
+    replies: number;
+    reposts: number;
+    quotes: number;
+    shares: number;
+  };
 }
 
 const ACME_SAMPLES: SamplePost[] = [
@@ -83,6 +91,20 @@ const ACME_SAMPLES: SamplePost[] = [
         text: "10-point treasury FX audit worksheet: https://acmepay.example.com/fx-audit?utm_source=threads&utm_campaign=threadsradar&utm_content=sun-1830-c",
         media: [],
       },
+    ],
+  },
+  {
+    day: 0,
+    slot: "08:30",
+    status: "PUBLISHED",
+    topic: "TreasuryOps",
+    insights: { views: 4820, likes: 94, replies: 27, reposts: 16, quotes: 5, shares: 31 },
+    segments: [
+      {
+        text: "Most finance teams obsess over a £15 SWIFT wire fee while quietly losing £2,100 on the same invoice to an unquoted weekend FX buffer.\n\nAlways pull the mid-market timestamp beside every settlement slip.",
+        media: [],
+      },
+      { text: "Mid-market FX delta benchmark: https://acmepay.example.com/spread-check", media: [] },
     ],
   },
   {
@@ -147,6 +169,20 @@ export const ATELIER_DEMO_POLICY: BrandPolicy = {
 
 const ATELIER_SAMPLES: SamplePost[] = [
   {
+    day: 0,
+    slot: "19:30",
+    status: "PUBLISHED",
+    topic: "工藝筆記",
+    insights: { views: 3190, likes: 78, replies: 19, reposts: 11, quotes: 3, shares: 22 },
+    segments: [
+      {
+        text: "買實木餐枱最易中伏嘅位唔係木種，而係桌面厚度寫「35mm」其實係中間空心加邊條貼皮。\n\n睇枱底接縫同螺絲孔邊緣，三秒就分到係直拼實木定夾板貼皮。",
+        media: [],
+      },
+      { text: "實木驗貨檢查表：https://atelierkobo.example.com/care-guide", media: [] },
+    ],
+  },
+  {
     day: 4,
     slot: "08:30",
     topic: "工藝筆記",
@@ -184,7 +220,12 @@ export async function demoPosts(): Promise<Post[]> {
       const isAi = s.ai ?? false;
       const sha = await canonicalPostHash({ brand_id: brandId, segments: s.segments, is_made_with_ai: isAi, topic_tag: s.topic ?? null });
       const now = new Date().toISOString();
-      const approved = s.status === "APPROVED";
+      const status = s.status ?? "DRAFT";
+      const approved = status === "APPROVED" || status === "PUBLISHED";
+      const published =
+        status === "PUBLISHED"
+          ? s.segments.map((_, segIdx) => ({ segment: segIdx, media_id: `demo-live-${prefix}-${i}-${segIdx}`, permalink: null, match: true }))
+          : [];
       out.push({
         id: `${prefix}_${i}`,
         brand_id: brandId,
@@ -192,7 +233,7 @@ export async function demoPosts(): Promise<Post[]> {
         candidate_group: s.candidate_group ?? null,
         reviewer_note: s.reviewer_note ?? null,
         scheduled_at: scheduled,
-        status: s.status ?? "DRAFT",
+        status,
         segments: s.segments,
         is_made_with_ai: isAi,
         topic_tag: s.topic ?? null,
@@ -201,9 +242,17 @@ export async function demoPosts(): Promise<Post[]> {
         approved_by: approved ? "approver@example.com" : null,
         approved_at: approved ? now : null,
         lint: lintSegments(s.segments, policy, { isMadeWithAi: isAi }),
-        attempt_count: 0,
+        attempt_count: status === "PUBLISHED" ? 1 : 0,
         last_error: null,
-        published: [],
+        published,
+        insights: s.insights
+          ? {
+              media_id: `demo-live-${prefix}-${i}-0`,
+              ...s.insights,
+              fetched_at: now,
+              error: null,
+            }
+          : null,
         updated_at: now,
       });
     }

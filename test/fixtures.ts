@@ -1,5 +1,7 @@
 import type { BrandPolicy } from "../src/core/policy";
+import type { InsightsPort } from "../src/services/insights";
 import type { ThreadsPort } from "../src/services/publisher";
+import type { MediaInsights } from "../src/threads/client";
 
 export const ACME_POLICY: BrandPolicy = {
   brand_id: "acme",
@@ -15,7 +17,7 @@ export const ACME_POLICY: BrandPolicy = {
 };
 
 /** Scriptable fake of the Threads API. Text read-back echoes what was posted unless overridden. */
-export class FakeThreads implements ThreadsPort {
+export class FakeThreads implements ThreadsPort, InsightsPort {
   calls: { op: string; args: unknown }[] = [];
   private seq = 0;
   private containers = new Map<string, { text?: string; statusSeq: string[] }>();
@@ -24,6 +26,7 @@ export class FakeThreads implements ThreadsPort {
   failPublishAt: { call: number; status: number } | null = null;
   readbackTransform: (t: string) => string = (t) => t;
   statusSeq: string[] = ["FINISHED"];
+  insightsByMedia = new Map<string, MediaInsights | Error>();
   private publishCount = 0;
 
   async createContainer(userId: string, _token: string, p: Parameters<ThreadsPort["createContainer"]>[2]) {
@@ -51,6 +54,12 @@ export class FakeThreads implements ThreadsPort {
   }
   async getMedia(mediaId: string) {
     return { id: mediaId, text: this.readbackTransform(this.media.get(mediaId) ?? ""), permalink: `https://threads.com/p/${mediaId}` };
+  }
+  async getMediaInsights(mediaId: string): Promise<MediaInsights> {
+    this.calls.push({ op: "insights", args: { mediaId } });
+    const entry = this.insightsByMedia.get(mediaId);
+    if (entry instanceof Error) throw entry;
+    return entry ?? { views: 0, likes: 0, replies: 0, reposts: 0, quotes: 0, shares: 0 };
   }
   creates() {
     return this.calls.filter((c) => c.op === "create").map((c) => c.args as Record<string, unknown>);

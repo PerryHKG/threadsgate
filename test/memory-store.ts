@@ -201,6 +201,29 @@ export class MemoryStore implements Store {
       (p) => p.brand_id === brandId && (p.status === "PUBLISHED" || p.status === "RECONCILE_MISMATCH") && p.updated_at >= since,
     ).length;
   }
+  async updateInsights(postId: string, insightsJson: string, at: string) {
+    const p = this.posts.get(postId);
+    if (p) Object.assign(p, { insights_json: insightsJson, insights_updated_at: at });
+  }
+  async listPublishedForInsights(brandId: string | null, since: string, limit: number) {
+    const rows = [...this.posts.values()].filter(
+      (p) =>
+        (brandId === null || p.brand_id === brandId) &&
+        (p.status === "PUBLISHED" || p.status === "RECONCILE_MISMATCH") &&
+        p.scheduled_at >= since,
+    );
+    if (brandId !== null) {
+      rows.sort((a, b) => b.scheduled_at.localeCompare(a.scheduled_at) || b.id.localeCompare(a.id));
+    } else {
+      rows.sort(
+        (a, b) =>
+          (a.insights_updated_at ?? "").localeCompare(b.insights_updated_at ?? "") ||
+          b.scheduled_at.localeCompare(a.scheduled_at) ||
+          b.id.localeCompare(a.id),
+      );
+    }
+    return rows.slice(0, limit).map((p) => ({ ...p }));
+  }
   async audit(e: AuditEntry) {
     this.auditLog.push({ ...e });
   }

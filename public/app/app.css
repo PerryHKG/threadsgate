@@ -231,3 +231,26 @@ button.publishnow:not(:disabled) { border-color: var(--ink); font-weight: 600; }
 .policydiff td.to { font-weight: 600; }
 .policybanner .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .policybanner .row .sha { margin-right: auto; }
+
+/* ---- Threads Insights scoreboard (tabular numerals, >= 44px controls) ---- */
+.pill.ins { background: #eceae2; color: var(--ink); font-variant-numeric: tabular-nums; }
+.insbox { border: 1px solid #d5d0c4; border-radius: 10px; padding: 10px 12px; background: #faf9f5; display: flex; flex-direction: column; gap: 8px; }
+.inshead { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.inshead-title { display: flex; flex-direction: column; gap: 2px; }
+.inshead-title strong { font-size: 13px; }
+.insgrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.insstat { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; display: flex; flex-direction: column; gap: 2px; }
+.insval { font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.2; color: var(--ink); }
+.inslbl { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.insfoot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.insbtn { min-height: 44px; min-width: 44px; font-weight: 600; }
+.insdrawer { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 6px; }
+.insdrawer summary { cursor: pointer; font-size: 12px; font-weight: 700; color: var(--ink); padding: 8px; min-height: 44px; display: flex; align-items: center; justify-content: space-between; gap: 6px; font-variant-numeric: tabular-nums; }
+.insdrawer-body { padding: 4px 6px 8px; display: flex; flex-direction: column; gap: 8px; }
+.instotals { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.instop { display: flex; flex-direction: column; gap: 4px; }
+.instop-item { display: flex; flex-direction: column; gap: 2px; width: 100%; text-align: left; padding: 7px 8px; min-height: 44px; border: 1px solid var(--line); border-radius: 8px; background: #faf9f5; }
+.instop-item:hover { background: #f0efe9; }
+.instop-hook { font-size: 12px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; width: 100%; }
+.instop-meta { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; display: flex; gap: 6px; flex-wrap: wrap; }
+

@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { encryptSecret } from "../src/lib/crypto";
 import type { Principal } from "../src/lib/auth";
-import { ackPolicy, approvePost, editPost, HttpError, ingestBatch, publishNowPost, rejectPolicy, reopenPost, revokePost, upsertPolicy, type PostDeps } from "../src/services/posts";
+import { ackPolicy, approvePost, editPost, HttpError, ingestBatch, presentPost, publishNowPost, rejectPolicy, reopenPost, revokePost, upsertPolicy, type PostDeps } from "../src/services/posts";
 import { publishDue, type PublisherDeps } from "../src/services/publisher";
+import { buildInsightsSummary, syncBrandInsights, syncPostInsights, syncRecentInsights, type InsightsDeps } from "../src/services/insights";
+import { parseMediaInsightsResponse, ThreadsApiError, ThreadsClient } from "../src/threads/client";
 import { tokenDecryptor } from "../src/services/accounts";
 import { ACME_POLICY, FakeThreads } from "./fixtures";
 import { MemoryStore } from "./memory-store";
@@ -645,4 +647,142 @@ describe("pick 1 of N candidate groups (ThreadsRadar)", () => {
     );
   });
 });
+
+describe("threads insights scoreboard & top hooks export", () => {
+  let store: MemoryStore;
+  let threads: FakeThreads;
+  let pubDeps: PublisherDeps;
+  let insDeps: InsightsDeps;
+
+  beforeEach(() => {
+    clock = new Date("2026-12-05T14:00:00.000Z");
+    store = new MemoryStore();
+    threads = new FakeThreads();
+    pubDeps = {
+      store,
+      threads,
+      decryptToken: tokenDecryptor(KEY),
+      mediaUrl: (m) => `https://gate.example.com/media/${m.sha256}.${m.ext}`,
+      now,
+      sleep: async () => {},
+    };
+    insDeps = {
+      store,
+      threads,
+      decryptToken: tokenDecryptor(KEY),
+      now,
+    };
+  });
+
+  it("parses both values[] and total_value shapes from Meta Threads Insights payloads", () => {
+    const parsed = parseMediaInsightsResponse({
+      data: [
+        { name: "views", values: [{ value: 2450 }] },
+        { name: "likes", total_value: { value: 68 } },
+        { name: "replies", values: [{ value: 19 }] },
+        { name: "reposts", values: [{ value: 11 }] },
+        { name: "quotes", values: [{ value: 4 }] },
+        { name: "unknown_metric", values: [{ value: 999 }] },
+      ],
+    });
+    expect(parsed).toEqual({ views: 2450, likes: 68, replies: 19, reposts: 11, quotes: 4, shares: null });
+  });
+
+  it("ThreadsClient.getMediaInsights falls back cleanly if Meta rejects in-development metrics with 400, but fails immediately on permission errors", async () => {
+    const seenUrls: string[] = [];
+    const client = new ThreadsClient(
+      { graphBase: "https://graph.threads.com/v1.0", oauthBase: "https://graph.threads.com", appId: "1", appSecret: "s" },
+      async (input) => {
+        const url = String(input);
+        seenUrls.push(url);
+        if (url.includes("shares")) {
+          return new Response(JSON.stringify({ error: { message: "Invalid metric shares", code: 100 } }), { status: 400 });
+        }
+        return new Response(
+          JSON.stringify({
+            data: [
+              { name: "views", values: [{ value: 1200 }] },
+              { name: "likes", values: [{ value: 30 }] },
+              { name: "replies", values: [{ value: 9 }] },
+              { name: "reposts", values: [{ value: 5 }] },
+              { name: "quotes", values: [{ value: 2 }] },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    );
+    const metrics = await client.getMediaInsights("18001", "tok");
+    expect(seenUrls).toHaveLength(2);
+    expect(metrics).toEqual({ views: 1200, likes: 30, replies: 9, reposts: 5, quotes: 2, shares: null });
+
+    let permCalls = 0;
+    const permClient = new ThreadsClient(
+      { graphBase: "https://graph.threads.com/v1.0", oauthBase: "https://graph.threads.com", appId: "1", appSecret: "s" },
+      async () => {
+        permCalls++;
+        return new Response(JSON.stringify({ error: { message: "Missing threads_manage_insights", code: 10 } }), { status: 400 });
+      },
+    );
+    await expect(permClient.getMediaInsights("18001", "tok")).rejects.toBeInstanceOf(ThreadsApiError);
+    expect(permCalls).toBe(1);
+  });
+
+  it("syncs published posts, ranks Top Hooks & topics, exposes parsed insights, and honors minAgeMs throttle", async () => {
+    const p1 = await seed(store, ["Hook Alpha: why wire spreads cost more than fees.\n\nData point.", TWO_F], "08:30", "2026-12-07");
+    const p2 = await seed(store, ["Hook Beta: 3 pre-close controls every controller checks.", TWO_F], "12:30", "2026-12-07");
+    await editPost(postDeps(store), AGENT, p1.post_id, { topic_tag: "TreasuryOps" });
+    await editPost(postDeps(store), AGENT, p2.post_id, { topic_tag: "PaymentControls" });
+    const p1Fresh = (await store.getPost(p1.post_id))!;
+    const p2Fresh = (await store.getPost(p2.post_id))!;
+    await connect(store);
+
+    const r1 = await publishNowPost(postDeps(store), pubDeps, HUMAN, p1Fresh.id, { content_sha256: p1Fresh.content_sha256 });
+    const r2 = await publishNowPost(postDeps(store), pubDeps, HUMAN, p2Fresh.id, { content_sha256: p2Fresh.content_sha256 });
+    const m1 = (JSON.parse(r1.post.published_json) as { media_id: string }[])[0]!.media_id;
+    const m2 = (JSON.parse(r2.post.published_json) as { media_id: string }[])[0]!.media_id;
+
+    threads.insightsByMedia.set(m1, { views: 4100, likes: 80, replies: 24, reposts: 15, quotes: 4, shares: 20 });
+    threads.insightsByMedia.set(m2, { views: 900, likes: 18, replies: 2, reposts: 1, quotes: 0, shares: 2 });
+
+    const syncRes = await syncBrandInsights(insDeps, "acme", { days: 30, actor: HUMAN.kind === "human" ? HUMAN.email : undefined });
+    expect(syncRes.synced).toBe(2);
+    expect(syncRes.failed).toBe(0);
+    expect(syncRes.summary.totals).toEqual({ views: 5000, likes: 98, replies: 26, reposts: 16, quotes: 4, shares: 22 });
+    expect(syncRes.summary.top_hooks[0]!.post_id).toBe(p1.post_id);
+    expect(syncRes.summary.top_hooks[0]!.topic_tag).toBe("TreasuryOps");
+    expect(syncRes.summary.by_topic[0]!.topic_tag).toBe("TreasuryOps");
+
+    const presented = presentPost((await store.getPost(p1.post_id))!);
+    expect(presented.insights?.views).toBe(4100);
+    expect(presented.insights?.replies).toBe(24);
+
+    // 5 minutes later with 15-minute agent throttle -> both posts skipped (0 Meta API calls)
+    clock = new Date(clock.getTime() + 5 * 60_000);
+    const beforeCalls = threads.calls.filter((c) => c.op === "insights").length;
+    const throttled = await syncBrandInsights(insDeps, "acme", { days: 30, minAgeMs: 15 * 60_000 });
+    expect(throttled.synced).toBe(0);
+    expect(throttled.skipped).toBe(2);
+    expect(threads.calls.filter((c) => c.op === "insights").length).toBe(beforeCalls);
+  });
+
+  it("refuses insights sync on DRAFT posts and records structured MISSING_INSIGHTS_SCOPE without crashing cron", async () => {
+    const draft = await seed(store);
+    await connect(store);
+    await expectHttp(syncPostInsights(insDeps, draft.post_id), 409, "NOT_PUBLISHED");
+
+    const pub = await publishNowPost(postDeps(store), pubDeps, HUMAN, draft.post_id, { content_sha256: draft.content_sha256 });
+    const mediaId = (JSON.parse(pub.post.published_json) as { media_id: string }[])[0]!.media_id;
+    threads.insightsByMedia.set(mediaId, new ThreadsApiError("Missing scope", 400, false, { error: { code: 10 } }));
+
+    const cronRes = await syncRecentInsights(insDeps, { days: 30, limit: 10 });
+    expect(cronRes).toEqual({ checked: 1, synced: 0, failed: 1 });
+    const row = (await store.getPost(draft.post_id))!;
+    expect(presentPost(row).insights?.error).toBe("MISSING_INSIGHTS_SCOPE");
+    const summary = await buildInsightsSummary(store, "acme", 30, now());
+    expect(summary.published_posts).toBe(1);
+    expect(summary.synced_posts).toBe(0);
+  });
+});
+
 

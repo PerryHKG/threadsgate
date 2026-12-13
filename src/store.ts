@@ -55,6 +55,8 @@ export interface PostRow {
   attempt_count: number;
   last_error: string | null;
   published_json: string;
+  insights_json?: string | null;
+  insights_updated_at?: string | null;
   created_by: string;
   created_at: string;
   updated_at: string;
@@ -143,6 +145,8 @@ export interface Store {
   finish(id: string, status: PostStatus, lastError: string | null, at: string): Promise<void>;
   releaseForRetry(id: string, lastError: string, at: string): Promise<void>;
   countPublishedSince(brandId: string, sinceIso: string): Promise<number>;
+  updateInsights(postId: string, insightsJson: string, at: string): Promise<void>;
+  listPublishedForInsights(brandId: string | null, sinceIso: string, limit: number): Promise<PostRow[]>;
 
   audit(e: AuditEntry): Promise<void>;
   listAudit(postId: string): Promise<AuditEntry[]>;
@@ -433,6 +437,35 @@ export class D1Store implements Store {
       .bind(brandId, sinceIso)
       .first<{ n: number }>();
     return r?.n ?? 0;
+  }
+
+  async updateInsights(postId: string, insightsJson: string, at: string): Promise<void> {
+    await this.db
+      .prepare("UPDATE posts SET insights_json = ?, insights_updated_at = ? WHERE id = ?")
+      .bind(insightsJson, at, postId)
+      .run();
+  }
+
+  async listPublishedForInsights(brandId: string | null, sinceIso: string, limit: number): Promise<PostRow[]> {
+    const r =
+      brandId !== null
+        ? await this.db
+            .prepare(
+              `SELECT * FROM posts
+               WHERE brand_id = ? AND status IN ('PUBLISHED','RECONCILE_MISMATCH') AND scheduled_at >= ?
+               ORDER BY scheduled_at DESC, id DESC LIMIT ?`,
+            )
+            .bind(brandId, sinceIso, limit)
+            .all<PostRow>()
+        : await this.db
+            .prepare(
+              `SELECT * FROM posts
+               WHERE status IN ('PUBLISHED','RECONCILE_MISMATCH') AND scheduled_at >= ?
+               ORDER BY COALESCE(insights_updated_at, '') ASC, scheduled_at DESC, id DESC LIMIT ?`,
+            )
+            .bind(sinceIso, limit)
+            .all<PostRow>();
+    return r.results;
   }
 
   async audit(e: AuditEntry): Promise<void> {

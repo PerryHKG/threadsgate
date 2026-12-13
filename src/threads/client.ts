@@ -36,6 +36,52 @@ export interface CreateContainerParams {
   is_made_with_ai?: boolean;
 }
 
+export interface MediaInsights {
+  views: number | null;
+  likes: number | null;
+  replies: number | null;
+  reposts: number | null;
+  quotes: number | null;
+  shares: number | null;
+}
+
+const INSIGHT_KEYS = ["views", "likes", "replies", "reposts", "quotes", "shares"] as const;
+const INSIGHT_METRIC_TIERS = [
+  "views,likes,replies,reposts,quotes,shares",
+  "views,likes,replies,reposts,quotes",
+  "likes,replies,reposts,quotes",
+] as const;
+
+type RawInsightEntry = {
+  name?: string;
+  values?: Array<{ value?: unknown }>;
+  total_value?: { value?: unknown };
+};
+
+export function parseMediaInsightsResponse(raw: { data?: RawInsightEntry[] } | null | undefined): MediaInsights {
+  const out: MediaInsights = { views: null, likes: null, replies: null, reposts: null, quotes: null, shares: null };
+  if (!raw || !Array.isArray(raw.data)) return out;
+  for (const item of raw.data) {
+    if (!item || typeof item.name !== "string") continue;
+    if (!(INSIGHT_KEYS as readonly string[]).includes(item.name)) continue;
+    const v =
+      typeof item.values?.[0]?.value === "number"
+        ? item.values[0].value
+        : typeof item.total_value?.value === "number"
+          ? item.total_value.value
+          : null;
+    if (v !== null && Number.isFinite(v)) {
+      out[item.name as keyof MediaInsights] = v;
+    }
+  }
+  return out;
+}
+
+function metaErrorCode(body: unknown): number | null {
+  const code = (body as { error?: { code?: unknown } } | null)?.error?.code;
+  return typeof code === "number" ? code : null;
+}
+
 export class ThreadsClient {
   constructor(
     private readonly cfg: ThreadsConfig,
@@ -107,6 +153,31 @@ export class ThreadsClient {
   async getMedia(mediaId: string, token: string): Promise<{ id: string; text?: string; permalink?: string; timestamp?: string }> {
     const q = new URLSearchParams({ fields: "id,text,permalink,timestamp", access_token: token });
     return this.call(`${this.cfg.graphBase}/${encodeURIComponent(mediaId)}?${q}`);
+  }
+
+  /**
+   * Fetch post-level insights via official Meta Threads Graph API (`threads_manage_insights`).
+   * Gracefully falls back if an in-development metric (`shares` or `views`) is rejected with HTTP 400.
+   */
+  async getMediaInsights(mediaId: string, token: string): Promise<MediaInsights> {
+    let lastErr: unknown;
+    for (let i = 0; i < INSIGHT_METRIC_TIERS.length; i++) {
+      const metric = INSIGHT_METRIC_TIERS[i]!;
+      const q = new URLSearchParams({ metric, access_token: token });
+      try {
+        const raw = await this.call<{ data?: RawInsightEntry[] }>(
+          `${this.cfg.graphBase}/${encodeURIComponent(mediaId)}/insights?${q}`,
+        );
+        return parseMediaInsightsResponse(raw);
+      } catch (err) {
+        lastErr = err;
+        if (!(err instanceof ThreadsApiError)) throw err;
+        const code = metaErrorCode(err.body);
+        const isAuthOrPerm = code === 10 || code === 190 || (code !== null && code >= 200 && code < 300);
+        if (err.status !== 400 || isAuthOrPerm || i === INSIGHT_METRIC_TIERS.length - 1) throw err;
+      }
+    }
+    throw lastErr;
   }
 
   async me(token: string): Promise<{ id: string; username?: string }> {

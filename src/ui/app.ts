@@ -7,7 +7,18 @@ import { hasBlocking, lintSegments, type LintFinding } from "../core/lint";
 import { stripJpegMetadataSegments } from "../core/media";
 import { slotToUtcIso, utcToLocal } from "../core/schedule";
 import { THREADS_MAX_CHARS, countThreadsChars, linkRanges, normalizeNewlines } from "../core/text";
-import { ApiError, DemoApi, HttpApi, type Api, type AuditItem, type Brand, type BrandSummary, type Post } from "./api";
+import {
+  ApiError,
+  DemoApi,
+  HttpApi,
+  type Api,
+  type AuditItem,
+  type Brand,
+  type BrandSummary,
+  type InsightsSummary,
+  type Post,
+  type PostInsights,
+} from "./api";
 import { append, clear, h, icon } from "./dom";
 import { addDays, defaultWeekStart, mondayOf, weekRange } from "./week";
 
@@ -30,6 +41,7 @@ interface State {
   brands: BrandSummary[];
   brandMenuOpen: boolean;
   brand: Brand | null;
+  insights: InsightsSummary | null;
   weekStart: string;
   posts: Post[];
   selectedId: string | null;
@@ -61,6 +73,7 @@ const state: State = {
   brands: [],
   brandMenuOpen: false,
   brand: null,
+  insights: null,
   weekStart: "",
   posts: [],
   selectedId: null,
@@ -257,6 +270,47 @@ async function refreshBrands(): Promise<void> {
   }
 }
 
+async function refreshInsightsSummary(): Promise<void> {
+  if (!state.brand) return;
+  try {
+    state.insights = await state.api.insights(state.brand.id, 30);
+  } catch {
+    state.insights = null;
+  }
+}
+
+async function refreshPostMetrics(postId: string): Promise<void> {
+  await run("Refresh insights", async () => {
+    const updated = await state.api.refreshPostInsights(postId);
+    replacePost(updated);
+    await selectPost(updated.id);
+    await refreshInsightsSummary();
+    if (updated.insights?.error) {
+      toast(`Insights note: ${updated.insights.error}`, "err");
+    } else {
+      const v = updated.insights?.views;
+      const r = updated.insights?.replies;
+      toast(`Synced from Threads${v !== null && v !== undefined ? ` · ${fmtMetric(v)} views` : ""}${r !== null && r !== undefined ? ` · ${fmtMetric(r)} replies` : ""}`);
+    }
+  });
+}
+
+async function refreshBrandMetrics(): Promise<void> {
+  if (!state.brand) return;
+  const brandId = state.brand.id;
+  await run("Sync 30d insights", async () => {
+    const res = await state.api.refreshBrandInsights(brandId, 30);
+    state.insights = res.summary;
+    await loadWeek();
+    toast(
+      res.failed > 0
+        ? `Synced ${res.synced} post(s), ${res.failed} failed — check post card for details`
+        : `Synced ${res.synced} published post(s) from Threads`,
+      res.failed > 0 ? "err" : "ok",
+    );
+  });
+}
+
 const STALE_DRAFT_GRACE_MS = 2 * 3600_000;
 
 function siblingsOf(p: Post): Post[] {
@@ -298,8 +352,9 @@ async function loadWeek(): Promise<void> {
 async function switchBrand(brandId: string, initialWeek?: string | null): Promise<void> {
   state.brandMenuOpen = false;
   state.lightbox = null;
+  state.insights = null;
   state.brand = await state.api.brand(brandId);
-  await refreshBrands();
+  await Promise.all([refreshBrands(), refreshInsightsSummary()]);
   rememberBrandUrl(state.brand.id);
   state.selectedId = null;
   state.weekStart = initialWeek ?? defaultWeekStart(state.brand.timezone);
@@ -418,7 +473,7 @@ async function publishNow(): Promise<void> {
       state.selectedId = r.post.id;
       await loadWeek();
     }
-    await refreshBrands();
+    await Promise.all([refreshBrands(), refreshInsightsSummary()]);
     const label = PUBLISH_OUTCOME_LABEL[r.outcome.result] ?? r.outcome.result;
     const bad = r.outcome.result === "FAILED" || r.outcome.result === "RECONCILE_MISMATCH";
     toast(r.outcome.reason && bad ? `${label} (${r.outcome.reason})` : label, bad ? "err" : "ok");
@@ -726,7 +781,104 @@ function renderPolicyBanner(): HTMLElement | null {
   return null;
 }
 
-// ---------------------------------------------------------------- render: queue
+// ---------------------------------------------------------------- render: queue & insights helpers
+
+function fmtMetric(n: number | null | undefined): string {
+  if (n === null || n === undefined || !Number.isFinite(n)) return "—";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+function fmtCompactInsights(ins: PostInsights | null | undefined): string | null {
+  if (!ins) return null;
+  const parts: string[] = [];
+  if (ins.views !== null) parts.push(`${fmtMetric(ins.views)} views`);
+  if (ins.replies !== null && (ins.replies > 0 || parts.length > 0)) parts.push(`${fmtMetric(ins.replies)} replies`);
+  else if (ins.likes !== null) parts.push(`${fmtMetric(ins.likes)} likes`);
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+function renderInsightsDrawer(): HTMLElement | null {
+  const s = state.insights;
+  const b = state.brand;
+  if (!b) return null;
+  if (!s && !b.connected) return null;
+  const views = s?.totals.views ?? 0;
+  const replies = s?.totals.replies ?? 0;
+  const likes = s?.totals.likes ?? 0;
+  const amp = (s?.totals.reposts ?? 0) + (s?.totals.quotes ?? 0) + (s?.totals.shares ?? 0);
+  const label =
+    s && s.synced_posts > 0
+      ? `30d Insights · ${fmtMetric(views)} views · ${fmtMetric(replies)} replies`
+      : `30d Insights${s && s.published_posts > 0 ? ` (${s.published_posts} live)` : ""}`;
+  return h(
+    "details",
+    { class: "insdrawer" },
+    h("summary", null, h("span", null, label), h("span", { "aria-hidden": "true" }, "▾")),
+    h(
+      "div",
+      { class: "insdrawer-body" },
+      h(
+        "div",
+        { class: "instotals" },
+        h("div", { class: "insstat" }, h("span", { class: "insval" }, fmtMetric(views)), h("span", { class: "inslbl" }, "Views")),
+        h("div", { class: "insstat" }, h("span", { class: "insval" }, fmtMetric(likes)), h("span", { class: "inslbl" }, "Likes")),
+        h("div", { class: "insstat" }, h("span", { class: "insval" }, fmtMetric(replies)), h("span", { class: "inslbl" }, "Replies")),
+        h("div", { class: "insstat" }, h("span", { class: "insval" }, fmtMetric(amp)), h("span", { class: "inslbl" }, "Reposts / Shares")),
+      ),
+      s && s.top_hooks.length > 0
+        ? h(
+            "div",
+            { class: "instop" },
+            h("span", { class: "inslbl" }, "Top hooks (30d · feeds ThreadsRadar)"),
+            ...s.top_hooks.slice(0, 5).map((item, idx) =>
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "instop-item",
+                  onclick: () => {
+                    if (!confirmDiscard()) return;
+                    const targetWeek = mondayOf(localParts(item.scheduled_at).date);
+                    void run("Open top hook", async () => {
+                      if (targetWeek !== state.weekStart) {
+                        state.weekStart = targetWeek;
+                        state.selectedId = item.post_id;
+                        await loadWeek();
+                      } else {
+                        await selectPost(item.post_id);
+                      }
+                    });
+                  },
+                },
+                h("span", { class: "instop-hook" }, `#${idx + 1} ${item.hook || "(post)"}`),
+                h(
+                  "span",
+                  { class: "instop-meta" },
+                  h("span", null, `${fmtMetric(item.metrics.views)} views`),
+                  h("span", null, `· ${fmtMetric(item.metrics.likes)} likes`),
+                  h("span", null, `· ${fmtMetric(item.metrics.replies)} replies`),
+                  item.topic_tag && h("span", null, `· #${item.topic_tag}`),
+                ),
+              ),
+            ),
+          )
+        : h("span", { class: "muted small" }, s && s.published_posts > 0 ? "Tap Sync to pull official Threads metrics." : "No published posts in the last 30 days."),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "ghost insbtn",
+          disabled: state.busy || !b.connected,
+          title: b.connected ? "Fetch latest official Threads Insights for recent published posts" : "Connect Threads first",
+          onclick: () => void refreshBrandMetrics(),
+        },
+        "↻ Sync 30d metrics",
+      ),
+    ),
+  );
+}
 
 function counts(lint: LintFinding[]): { p0: number; p1: number } {
   return { p0: lint.filter((f) => f.severity === "P0").length, p1: lint.filter((f) => f.severity === "P1").length };
@@ -735,6 +887,7 @@ function counts(lint: LintFinding[]): { p0: number; p1: number } {
 function renderQueueItem(p: Post, badge?: string): HTMLElement {
   const c = counts(p.lint);
   const firstLine = (p.segments[0]?.text ?? "").split("\n").find((l) => l.trim()) ?? "(empty)";
+  const insBadge = p.status === "PUBLISHED" || p.status === "RECONCILE_MISMATCH" ? fmtCompactInsights(p.insights) : null;
   return h(
     "button",
     {
@@ -750,6 +903,7 @@ function renderQueueItem(p: Post, badge?: string): HTMLElement {
       "span",
       { class: "qmeta" },
       h("span", { class: `pill s-${p.status.toLowerCase()}` }, STATUS_LABEL[p.status] ?? p.status),
+      insBadge && h("span", { class: "pill ins" }, insBadge),
       isStaleDraft(p) && h("span", { class: "pill" }, "past slot"),
       c.p0 > 0 && h("span", { class: "pill p0" }, `P0 ×${c.p0}`),
       c.p1 > 0 && h("span", { class: "pill p1" }, `P1 ×${c.p1}`),
@@ -823,6 +977,7 @@ function renderQueue(): HTMLElement {
       ),
     ]);
   }
+  append(list, [renderInsightsDrawer()]);
   return list;
 }
 
@@ -1100,6 +1255,71 @@ function renderPreview(): HTMLElement {
 
 // ---------------------------------------------------------------- render: editor panel
 
+function renderPostInsightsCard(p: Post): HTMLElement {
+  const ins = p.insights;
+  const views = ins?.views ?? null;
+  const likes = ins?.likes ?? null;
+  const replies = ins?.replies ?? null;
+  const reposts = ins?.reposts ?? null;
+  const quotes = ins?.quotes ?? null;
+  const shares = ins?.shares ?? null;
+  const engagements = (likes ?? 0) + (replies ?? 0) + (reposts ?? 0) + (quotes ?? 0) + (shares ?? 0);
+  const engRate = views && views > 0 ? `${((engagements / views) * 100).toFixed(1)}% eng.` : null;
+  const syncedLabel = ins?.fetched_at
+    ? `Synced ${new Date(ins.fetched_at).toLocaleString("en-GB", { timeZone: tz(), day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}`
+    : "Not synced yet · auto-syncs every 6h";
+
+  const stat = (val: number | null, label: string) =>
+    h("div", { class: "insstat" }, h("span", { class: "insval" }, fmtMetric(val)), h("span", { class: "inslbl" }, label));
+
+  return h(
+    "div",
+    { class: "insbox", role: "region", "aria-label": "Threads Insights" },
+    h(
+      "div",
+      { class: "inshead" },
+      h("div", { class: "inshead-title" }, h("strong", null, "Threads Insights"), h("span", { class: "muted small" }, syncedLabel)),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "ghost insbtn",
+          disabled: state.busy || !state.brand?.connected,
+          title: "Fetch latest views, likes, replies, reposts, quotes, and shares from Meta Threads API",
+          onclick: () => void refreshPostMetrics(p.id),
+        },
+        "↻ Refresh",
+      ),
+    ),
+    h(
+      "div",
+      { class: "insgrid" },
+      stat(views, "Views"),
+      stat(likes, "Likes"),
+      stat(replies, "Replies"),
+      stat(reposts, "Reposts"),
+      stat(quotes, "Quotes"),
+      stat(shares, "Shares"),
+    ),
+    ins?.error === "MISSING_INSIGHTS_SCOPE"
+      ? h(
+          "div",
+          { class: "note warn" },
+          "Missing Meta `threads_manage_insights` permission. ",
+          !isDemo && state.brand && h("a", { href: `/oauth/start?brand=${encodeURIComponent(state.brand.id)}` }, "Reconnect Threads OAuth →"),
+        )
+      : ins?.error
+        ? h("div", { class: "note warn" }, `Insights API note: ${ins.error}`)
+        : null,
+    h(
+      "div",
+      { class: "insfoot" },
+      h("span", null, engRate ? `${engRate} · ${fmtMetric(engagements)} total engagements` : "Official Meta Threads Graph API"),
+      ins?.media_id && h("code", { class: "sha" }, `id ${ins.media_id.slice(-8)}`),
+    ),
+  );
+}
+
 function renderEditor(): HTMLElement {
   const p = selected();
   const d = state.draft;
@@ -1127,6 +1347,9 @@ function renderEditor(): HTMLElement {
       inPast && editable && h("span", { class: "pill p0" }, "Past time"),
     ),
   ]);
+  if (p.status === "PUBLISHED" || p.status === "RECONCILE_MISMATCH") {
+    append(panel, [renderPostInsightsCard(p)]);
+  }
   if (editable) {
     append(panel, [
       h(

@@ -3,7 +3,7 @@
 **Governed Control Tower for Meta Threads.** An AI agent discovers topics and drafts posts, a human approves the exact rendered bytes on mobile or desktop, an edge scheduler publishes those exact bytes and reconciles them byte-for-byte against live Threads—then full-account engagement and website conversion data feed back into the next drafting cycle.
 
 [![CI](https://github.com/PerryHKG/threadsgate/actions/workflows/ci.yml/badge.svg)](https://github.com/PerryHKG/threadsgate/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/release-v1.3.0-181614)](https://github.com/PerryHKG/threadsgate/releases/tag/v1.3.0)
+[![Release](https://img.shields.io/badge/release-v1.4.0-181614)](https://github.com/PerryHKG/threadsgate/releases/tag/v1.4.0)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2563eb)](LICENSE)
 [![Runtime: Cloudflare Workers](https://img.shields.io/badge/runtime-Cloudflare_Workers_+_D1_+_R2-f38020)](wrangler.jsonc)
 [![API: Official Threads Graph API](https://img.shields.io/badge/API-graph.threads.com-16a34a)](https://developers.facebook.com/docs/threads)
@@ -21,9 +21,9 @@ AI coding and writing agents can draft a week of Threads posts in thirty seconds
 1. **Manual phone copy-paste drudgery:** copying drafts into a phone every morning, fixing Markdown leaks (`**bold**`, `\$`) that Threads prints literally, re-spacing paragraphs that collapse on mobile, manually screen-capping images to strip generator metadata, and guessing which posts actually drive site clicks.
 2. **Unchecked "auto-post" agents:** handing an MCP server or cron script direct publish credentials—a separation-of-duties failure where one hallucinated claim, broken placeholder (`[TODO]`), or unapproved link goes live under your brand.
 
-**threadsgate treats every AI-drafted post like a bank payment instruction.** A **Maker** (your AI agent) scouts news, prepares drafts, and uploads clean media; a **Checker** (a human verified via Cloudflare Access) inspects a faithful `390px` Threads preview and signs off on a `SHA-256` content hash; the **Publisher** re-verifies that hash before calling `graph.threads.com`, and reconciles the live post text afterward.
+**threadsgate treats every AI-drafted post like a bank payment instruction.** A **Maker** (your AI agent or PR contributor workflow) prepares drafts and clean media; a **Checker** (a human verified via Cloudflare Access) inspects a faithful `390px` Threads preview and signs off on a `SHA-256` content hash; the **Publisher** re-verifies that hash before calling `graph.threads.com`, and reconciles the live post text afterward.
 
-| Capability | Raw MCP / Auto-Post Scripts | VPS Social Schedulers | **threadsgate (`v1.3.0`)** |
+| Capability | Raw MCP / Auto-Post Scripts | VPS Social Schedulers | **threadsgate (`v1.4.0`)** |
 | :--- | :--- | :--- | :--- |
 | **Separation of duties** | Agent holds publish token | Shared admin session | **Physical Maker (`AGENT_API_KEY`) vs. Checker (Cloudflare Access JWT) split** |
 | **Approval binding** | None or boolean flag | Boolean database flag | **Hash-locked (`content_sha256`); editing 1 byte voids approval** |
@@ -52,9 +52,10 @@ Most schedulers go blind whenever you post natively from your phone. `threadsgat
 
 ---
 
-## Key Features (`v1.3.0`)
+## Key Features (`v1.4.0`)
 
 - **Multi-Brand Top-Left Switcher:** manage 1–N Threads accounts from one deployment (`GET /api/human/brands/list`). Switch brands in one tap with live OAuth status, draft/scheduled badges, and isolated per-brand policy cartridges—all connected through a single Meta App.
+- **PR Team Google Doc -> `DRAFT` Importer (`v1.4.0`):** export collaborative Google Docs or local Markdown via [`scripts/import_gdoc.py`](scripts/import_gdoc.py) using [`docs/templates/pr-batch-template.md`](docs/templates/pr-batch-template.md). Automatically unwraps Google Docs escapes (`\$`, `\_`), `google.com/url?q=` redirects, Drive image links, and embedded base64 images; scrubs 100% of EXIF/XMP/IPTC/C2PA metadata via `strip_exif.py`; blocks P0 violations (`[TODO]`, banned terms, `1F` link leaks, off-policy slots) before any network call; and submits strictly as `DRAFT`.
 - **Faithful `390px` Threads Simulator + Full-Screen Lightbox:** renders `pre-wrap` whitespace, `15/21px` typography, `1F → 2F` reply chains, topic tags, and `4:5` carousels in light or dark mode. Tap any photo or carousel slide to inspect it in a mobile full-screen lightbox (`object-fit: contain`) with touch swipe and keyboard navigation.
 - **Pick-1-of-N Candidate Groups & Stale-Draft Auto-Collapse:** upstream radars submit `N` competing options for the same slot under a shared `candidate_group` (each carrying a non-published `reviewer_note` with news citations, math inputs, and First-Hour Reply Playbooks). Approving or publishing one option atomically revokes remaining `DRAFT` siblings (`post.sibling_revoked`), and unreviewed drafts `> 2h` past their slot collapse out of the active queue.
 - **Human-Only `Publish Now` with Live Progress & Persistent Verification Banner:** release a clean `DRAFT` or `APPROVED` post immediately through the exact same `publishOne` hash-lock and reconciliation gates as the cron, with a live elapsed timer (`Publishing… 12s`) and a persistent green confirmation banner linking directly to the live `1F` / `2F` Threads posts.
@@ -62,7 +63,7 @@ Most schedulers go blind whenever you post natively from your phone. `threadsgat
 - **Full-Account Insights & Brand-Agnostic Website Funnel (`v1.2.0`):** tracks 30-day followers, views, likes, replies, reposts, shares, and link clicks across both managed and native phone posts, exports ranked Top Hooks (`GET /api/agent/insights`) so upstream agents continuously learn from real engagement, and attributes post UTMs to website landing pages and payment click attempts.
 - **Zero-Metadata Media Gate & 1-Tap Screen-Cap Re-baker:** uploads carrying EXIF, XMP, IPTC, Display-P3 `APP2` ICC profiles, or C2PA (`APP11` / JUMBF) provenance chunks are rejected at ingest (`422`). Reviewers can re-bake any slide in-browser (`📱 Screen-Cap Bake` / `stripJpegMetadataSegments()`) or batch-sanitize upstream via `python3 scripts/strip_exif.py --screencap`.
 - **Cross-Timezone Schedule Picker & Shared Deterministic Linter:** reschedule in the brand's IANA timezone alongside live **London (`LDN`)** and **New York (`NYC`)** clocks; character counting (ASCII/CJK = 1 per code point, emoji = UTF-8 byte length) and P0/P1 rules run identically in browser and Worker (`src/core`).
-- **Drop-In Agent Skills (`threadsgate` + `ThreadsRadar`):** includes [`skills/threadsgate/SKILL.md`](skills/threadsgate/SKILL.md) for batch drafting and [`skills/threadsradar/SKILL.md`](skills/threadsradar/SKILL.md) ([automation template](skills/threadsradar/automation-template.md)) for autonomous daily news scouting + human request fulfillment.
+- **Drop-In Agent Skills (`threadsgate` + `ThreadsRadar` + `GDoc Import`):** includes [`skills/threadsgate/SKILL.md`](skills/threadsgate/SKILL.md) (batch drafting), [`skills/threadsradar/SKILL.md`](skills/threadsradar/SKILL.md) (autonomous daily topic radar + human request polling), and [`skills/threadsgate-gdoc-import/SKILL.md`](skills/threadsgate-gdoc-import/SKILL.md) (PR team Google Doc import).
 
 ---
 
@@ -197,12 +198,37 @@ curl -fsSL -X POST "$THREADSGATE_URL/api/agent/batches" \
   -d @batch.json
 ```
 
+### PR Team Google Doc Workflow (`v1.4.0`)
+
+Share [`docs/templates/pr-batch-template.md`](docs/templates/pr-batch-template.md) with PR contributors in Google Docs, then compile, strip EXIF/C2PA metadata, lint P0/P1 rules locally, and submit strictly as `DRAFT`:
+
+```bash
+# Dry-run directly from a Google Doc URL or local Markdown file
+python3 scripts/import_gdoc.py \
+  --gdoc "https://docs.google.com/document/d/<DOC_ID>/edit" \
+  --policy /path/to/brand/AGENTS.md \
+  --screencap \
+  --dry-run \
+  --out-json /tmp/pr-batch.json
+
+# Upload scrubbed media (PUT /api/agent/media) and push strictly DRAFT batch
+THREADSGATE_URL="https://threadsgate.<subdomain>.workers.dev" \
+THREADSGATE_AGENT_API_KEY="$THREADSGATE_AGENT_KEY" \
+python3 scripts/import_gdoc.py \
+  --gdoc "<DOC_ID>" \
+  --policy /path/to/brand/AGENTS.md \
+  --screencap \
+  --push
+```
+
+Exit code `2` blocks on any P0 rule (`[TODO]`, banned terms, external links in `1F`, off-policy slots, `> 500` chars) before making any HTTP calls. See [`skills/threadsgate-gdoc-import/SKILL.md`](skills/threadsgate-gdoc-import/SKILL.md).
+
 ### API Surface
 
 | Zone | Authentication | Endpoints |
 | :--- | :--- | :--- |
-| **Agent (Maker)** | `Authorization: Bearer $AGENT_API_KEY` | `PUT /api/agent/brands`, `PUT /api/agent/media`, `POST /api/agent/batches`, `GET /api/agent/posts?brand=`, `GET` & `PATCH /api/agent/posts/:id` (`DRAFT` only), `GET /api/agent/insights?brand=&days=30`, `POST /api/agent/insights/sync?brand=`, `GET` & `POST /api/agent/radar/runs`, `GET /api/agent/radar/requests`, `POST /api/agent/radar/requests/:id/fulfill`, `GET` & `POST /api/agent/analytics/web` |
-| **Human (Checker)** | Cloudflare Access JWT + `APPROVER_EMAILS` | `GET /api/human/me`, `GET /api/human/brands/list`, `GET /api/human/brands?brand=`, `GET /api/human/posts?brand=`, `GET` & `PATCH /api/human/posts/:id`, `PUT /api/human/media`, `POST .../approve` `{content_sha256}`, `POST .../revoke`, `POST .../reopen`, `POST .../publish-now` `{content_sha256}`, `GET .../audit`, `POST /api/human/brands/:id/policy/ack`, `POST .../policy/reject`, `GET /api/human/insights?brand=&days=30`, `POST /api/human/brands/:id/insights/refresh`, `POST /api/human/posts/:id/insights/refresh`, `GET /api/human/radar`, `GET` & `POST /api/human/radar/requests`, `POST /api/human/radar/requests/:id/cancel`, `GET /api/human/analytics/web`, `PUT /api/human/analytics/web/config`, `POST /api/human/analytics/web/refresh`, `GET /oauth/start?brand=` |
+| **Agent (Maker)** | `Authorization: Bearer $AGENT_API_KEY` | `PUT /api/agent/brands`, `PUT /api/agent/media`, `POST /api/agent/batches`, `GET /api/agent/posts?brand=`, `GET` & `PATCH /api/agent/posts/:id` (`DRAFT` only), `GET /api/agent/insights?brand=&days=30`, `POST /api/agent/insights/sync?brand=`, `GET /api/agent/radar?brand=&limit=`, `POST /api/agent/radar/runs`, `GET /api/agent/radar/requests`, `POST /api/agent/radar/requests/:id/fulfill`, `GET` & `POST /api/agent/analytics/web` |
+| **Human (Checker)** | Cloudflare Access JWT + `APPROVER_EMAILS` | `GET /api/human/me`, `GET /api/human/brands/list`, `GET /api/human/brands?brand=`, `GET /api/human/posts?brand=`, `GET` & `PATCH /api/human/posts/:id`, `PUT /api/human/media`, `POST .../approve` `{content_sha256}`, `POST .../revoke`, `POST .../reopen`, `POST .../publish-now` `{content_sha256}`, `GET .../audit`, `POST /api/human/brands/:id/policy/ack`, `POST .../policy/reject`, `GET /api/human/insights?brand=&days=30`, `POST /api/human/brands/:id/insights/refresh`, `POST /api/human/posts/:id/insights/refresh`, `GET /api/human/radar`, `GET` & `POST /api/human/radar/requests`, `POST /api/human/radar/requests/:id/cancel`, `GET /api/human/web-analytics?brand=&days=`, `PUT /api/human/brands/:id/web-analytics`, `POST /api/human/brands/:id/web-analytics/refresh`, `GET /oauth/start?brand=` |
 | **Public** | None | `GET /media/:sha256.:ext` (`GET` & `HEAD`), `GET /demo/` (in-browser sandbox, zero server data), `GET /healthz` |
 
 `POST /api/human/posts/:id/publish-now` releases a post immediately instead of waiting for its slot. It accepts `APPROVED` posts whose approved hash equals `content_sha256`, or `DRAFT` posts with zero P0 findings (approved and published in one step, audited as `post.approved` + `post.publish_now`). Any other status returns `409 NOT_PUBLISHABLE`. The response is `{ outcome, post }`, where `outcome.result` is `PUBLISHED`, `RECONCILE_MISMATCH`, `FAILED`, `RETRY`, or `SKIPPED` (the scheduler claimed the row first).
@@ -250,7 +276,7 @@ cp .dev.vars.example .dev.vars
 npm run db:migrate:local
 npm run dev
 
-# Full typecheck + 78 unit/governance tests + UI bundle + policy gate:
+# Full typecheck + 80 Vitest (+ 11 Python importer) tests + UI bundle + policy gate:
 npm run verify
 npm run build:demo   # emits dist/simulator-demo.html
 ```

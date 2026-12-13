@@ -42,6 +42,19 @@ interface LightboxState {
   mediaIndex: number;
 }
 
+interface PublishingState {
+  postId: string;
+  handle: string;
+  elapsedSec: number;
+}
+
+interface PublishNotice {
+  kind: "ok" | "err";
+  title: string;
+  detail: string;
+  links: { label: string; url: string }[];
+}
+
 interface State {
   api: Api;
   me: string;
@@ -63,6 +76,8 @@ interface State {
   draft: Draft | null;
   audit: AuditItem[];
   lightbox: LightboxState | null;
+  publishing: PublishingState | null;
+  publishNotice: PublishNotice | null;
   dark: boolean;
   busy: boolean;
 }
@@ -105,6 +120,8 @@ const state: State = {
   draft: null,
   audit: [],
   lightbox: null,
+  publishing: null,
+  publishNotice: null,
   dark: params.get("theme") === "dark",
   busy: false,
 };
@@ -190,7 +207,7 @@ function dayLabel(localDate: string): string {
 }
 
 let toastTimer: number | undefined;
-function toast(msg: string, kind: "ok" | "err" = "ok"): void {
+function toast(msg: string, kind: "ok" | "err" = "ok", ms = 3800): void {
   let el = document.getElementById("toast");
   if (!el) {
     el = h("div", { id: "toast", class: "toast", role: "status", "aria-live": "polite" });
@@ -199,7 +216,7 @@ function toast(msg: string, kind: "ok" | "err" = "ok"): void {
   el.textContent = msg;
   el.className = `toast show ${kind}`;
   window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => (el.className = "toast"), 3800);
+  toastTimer = window.setTimeout(() => (el.className = "toast"), ms);
 }
 
 async function run(label: string, fn: () => Promise<void>): Promise<void> {
@@ -613,21 +630,64 @@ async function publishNow(): Promise<void> {
   if (!p || isDirty() || (p.status !== "DRAFT" && p.status !== "APPROVED")) return;
   const handle = state.brand?.threads_username ?? state.brand?.display_name ?? "this account";
   if (!window.confirm(`Publish to @${handle} now? This skips the scheduled time.`)) return;
-  await run("Publish now", async () => {
-    const r = await state.api.publishNow(p.id, p.content_sha256);
-    state.selectedId = r.post.id;
-    await loadWeek();
-    if (!state.posts.some((x) => x.id === r.post.id)) {
-      // Slot moved to "now" (possibly another week): show the post where it now lives.
-      state.weekStart = mondayOf(localParts(r.post.scheduled_at).date);
+  state.publishNotice = null;
+  state.publishing = { postId: p.id, handle, elapsedSec: 0 };
+  const started = Date.now();
+  const ticker = window.setInterval(() => {
+    if (!state.publishing) return;
+    const sec = Math.max(1, Math.floor((Date.now() - started) / 1000));
+    state.publishing.elapsedSec = sec;
+    const clock = document.querySelector<HTMLElement>(".pubbanner-clock");
+    if (clock) clock.textContent = `Publishing to @${handle}… ${sec}s`;
+    const btn = document.querySelector<HTMLButtonElement>("button.publishnow");
+    if (btn) btn.textContent = `Publishing… ${sec}s`;
+  }, 1000);
+  try {
+    await run("Publish now", async () => {
+      const r = await state.api.publishNow(p.id, p.content_sha256);
+      window.clearInterval(ticker);
+      state.publishing = null;
+
+      const label = PUBLISH_OUTCOME_LABEL[r.outcome.result] ?? r.outcome.result;
+      const bad = r.outcome.result === "FAILED" || r.outcome.result === "RECONCILE_MISMATCH";
+      const links = (r.post.published ?? [])
+        .filter((x) => Boolean(x.permalink))
+        .map((x) => ({
+          label: `Open ${x.segment + 1}F on Threads ${x.match ? "✓" : "≠"}`,
+          url: x.permalink as string,
+        }));
+      const title =
+        r.outcome.result === "PUBLISHED"
+          ? `Published live to @${handle} ✓`
+          : r.outcome.result === "RECONCILE_MISMATCH"
+            ? `Published to @${handle} — text mismatch detected`
+            : `Publish to @${handle}: ${r.outcome.result}`;
+      const detail = r.outcome.reason && bad ? `${label} (${r.outcome.reason})` : label;
+
+      state.publishNotice = { kind: bad ? "err" : "ok", title, detail, links };
       state.selectedId = r.post.id;
-      await loadWeek();
+      replacePost(r.post);
+      // Surface the confirmation banner & toast immediately — don't wait for background refreshes.
+      render();
+      toast(r.outcome.result === "PUBLISHED" ? `${title} — ${detail}` : detail, bad ? "err" : "ok", 7500);
+      try {
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      } catch {
+        // Ignore non-browser environments
+      }
+
+      // Refresh the exact target week once (handles Monday -> Sunday week boundary without double-fetch).
+      const targetWeek = mondayOf(localParts(r.post.scheduled_at).date);
+      if (targetWeek !== state.weekStart) state.weekStart = targetWeek;
+      await Promise.all([loadWeek(), refreshBrands(), refreshInsightsSummary()]);
+    });
+  } finally {
+    window.clearInterval(ticker);
+    if (state.publishing) {
+      state.publishing = null;
+      render();
     }
-    await Promise.all([refreshBrands(), refreshInsightsSummary()]);
-    const label = PUBLISH_OUTCOME_LABEL[r.outcome.result] ?? r.outcome.result;
-    const bad = r.outcome.result === "FAILED" || r.outcome.result === "RECONCILE_MISMATCH";
-    toast(r.outcome.reason && bad ? `${label} (${r.outcome.reason})` : label, bad ? "err" : "ok");
-  });
+  }
 }
 
 async function decidePolicy(decision: "accept" | "reject" | "ack"): Promise<void> {
@@ -1804,6 +1864,7 @@ function renderDecision(p: Post, dirty: boolean, liveLint: LintFinding[]): HTMLE
   const sha = h("code", { class: "sha", title: p.content_sha256 }, `sha256 ${p.content_sha256.slice(0, 12)}…`);
   const connected = state.brand?.connected ?? false;
   const openSibs = p.candidate_group ? siblingsOf(p).filter((x) => x.id !== p.id && x.status === "DRAFT").length : 0;
+  const isPublishingThis = state.publishing?.postId === p.id;
   const publishNowBtn = (extraBlock: boolean, why: string) =>
     h(
       "button",
@@ -1813,7 +1874,7 @@ function renderDecision(p: Post, dirty: boolean, liveLint: LintFinding[]): HTMLE
         disabled: extraBlock || !connected || state.busy,
         title: !connected ? "Connect this brand to Threads first" : extraBlock ? why : "Publish immediately instead of waiting for the scheduled slot",
       },
-      "Publish now",
+      isPublishingThis ? `Publishing… ${state.publishing?.elapsedSec ?? 0}s` : "Publish now",
     );
   switch (p.status) {
     case "DRAFT":
@@ -1892,6 +1953,64 @@ function renderLive(): void {
   document.getElementById("decision")?.replaceWith(renderDecision(p, isDirty(), liveLint));
 }
 
+function renderPublishBanner(): HTMLElement | null {
+  if (state.publishing) {
+    const { handle, elapsedSec } = state.publishing;
+    return h(
+      "section",
+      { class: "pubbanner pending", role: "status", "aria-live": "polite" },
+      h(
+        "div",
+        { class: "pubbanner-head" },
+        h(
+          "div",
+          { class: "pubbanner-title" },
+          h("span", { class: "pubbanner-dot", "aria-hidden": "true" }),
+          h("span", { class: "pubbanner-clock" }, `Publishing to @${handle}… ${elapsedSec}s`),
+        ),
+      ),
+      h(
+        "div",
+        { class: "pubbanner-detail" },
+        "Uploading media container to Meta Threads, posting reply chain, and verifying read-back (typically 10–25s). Keep this tab open.",
+      ),
+    );
+  }
+  if (!state.publishNotice) return null;
+  const n = state.publishNotice;
+  return h(
+    "section",
+    { class: `pubbanner ${n.kind}`, role: "status", "aria-live": "polite" },
+    h(
+      "div",
+      { class: "pubbanner-head" },
+      h("div", { class: "pubbanner-title" }, n.title),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "ghost pubbanner-dismiss",
+          onclick: () => {
+            state.publishNotice = null;
+            render();
+          },
+        },
+        "Dismiss",
+      ),
+    ),
+    h("div", { class: "pubbanner-detail" }, n.detail),
+    n.links.length
+      ? h(
+          "div",
+          { class: "pubbanner-actions" },
+          ...n.links.map((lk) =>
+            h("a", { class: "pubbanner-link", href: lk.url, target: "_blank", rel: "noopener noreferrer" }, `${lk.label} ↗`),
+          ),
+        )
+      : null,
+  );
+}
+
 function render(): void {
   clear(root);
   root.className = state.busy ? "busy" : "";
@@ -1941,7 +2060,7 @@ function render(): void {
           })
         : h("main", { class: "layout" }, renderQueue(), renderPreview(), renderEditor());
 
-  append(root, [renderHeader(), renderPolicyBanner(), body, state.tab === "queue" ? renderLightbox() : null]);
+  append(root, [renderHeader(), renderPolicyBanner(), renderPublishBanner(), body, state.tab === "queue" ? renderLightbox() : null]);
 }
 
 // ---------------------------------------------------------------- boot & global listeners

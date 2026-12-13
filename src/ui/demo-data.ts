@@ -261,3 +261,258 @@ export async function demoPosts(): Promise<Post[]> {
   await buildFor("atelier", ATELIER_DEMO_POLICY, "atdemo", ATELIER_SAMPLES);
   return out;
 }
+
+export interface DemoNativePost {
+  brand_id: string;
+  media_id: string;
+  published_at: string;
+  topic_tag: string | null;
+  hook: string;
+  permalink: string | null;
+  views: number;
+  likes: number;
+  replies: number;
+  reposts: number;
+  quotes: number;
+  shares: number;
+}
+
+export function demoNativePosts(): DemoNativePost[] {
+  const now = Date.now();
+  const daysAgo = (d: number) => new Date(now - d * 86_400_000).toISOString();
+  return [
+    {
+      brand_id: "acme",
+      media_id: "demo-native-acme-1",
+      published_at: daysAgo(4),
+      topic_tag: "TreasuryOps",
+      hook: "Quick phone note from a CFO roundtable in London: 7 out of 10 teams had no idea their bank added a 1.8% weekend FX buffer.",
+      permalink: null,
+      views: 6340,
+      likes: 128,
+      replies: 39,
+      reposts: 21,
+      quotes: 8,
+      shares: 44,
+    },
+    {
+      brand_id: "acme",
+      media_id: "demo-native-acme-2",
+      published_at: daysAgo(9),
+      topic_tag: "PaymentControls",
+      hook: "Honest poll for SaaS founders: do you still approve international wire batches over Slack or WhatsApp?",
+      permalink: null,
+      views: 2890,
+      likes: 52,
+      replies: 31,
+      reposts: 6,
+      quotes: 3,
+      shares: 12,
+    },
+    {
+      brand_id: "atelier",
+      media_id: "demo-native-atelier-1",
+      published_at: daysAgo(3),
+      topic_tag: "工藝筆記",
+      hook: "今朝去木廠揀白橡木板，師傅教一個三秒睇含水率嘅方法：摸截面邊角有冇微裂紋。",
+      permalink: null,
+      views: 4410,
+      likes: 112,
+      replies: 29,
+      reposts: 14,
+      quotes: 4,
+      shares: 38,
+    },
+  ];
+}
+
+export function demoRadarRuns() {
+  const now = new Date().toISOString();
+  return {
+    acme: [
+      {
+        id: "rad_demo_acme_1",
+        brand_id: "acme",
+        run_at: now,
+        market: "UK / EU",
+        summary: "Scanned 18 treasury & FX clearing signals (7d window); drafted 3 Pick-1-of-3 candidates grounded in Acme Pay spread benchmarks.",
+        candidate_group: "radar-sun-1830",
+        created_by: "agent:threadsradar",
+        created_at: now,
+        topics: [
+          {
+            title: "ECB SEPA Instant Mandate: 10-second EUR clearing vs 48h T+2 float",
+            angle: "Data Anomaly — €38,800/yr hidden cost of leaving EUR B2B receivables in T+2 correspondent queues.",
+            market: "EU",
+            source_name: "ECB Clearing Bulletin",
+            source_url: "https://acmepay.example.com/fx-audit",
+            published_at: now.slice(0, 10),
+            heat_score: 94,
+            status: "drafted" as const,
+            reason: "Option A in Queue · strong numerical tension + direct calculator deep-link.",
+            post_id: "demo_0",
+            candidate_group: "radar-sun-1830",
+          },
+          {
+            title: "UK PSR Cross-Border Interchange Note on zero-fee FX markups",
+            angle: "Contrarian Fee Breakdown — 142 bps hidden FX spread is 3.4x an explicit SWIFT wire fee.",
+            market: "UK",
+            source_name: "UK Payment Systems Regulator",
+            source_url: "https://acmepay.example.com/spread-check",
+            published_at: now.slice(0, 10),
+            heat_score: 89,
+            status: "drafted" as const,
+            reason: "Option B in Queue · mirrors #1 Top Hook (4.8k views) angle with fresh Q4 data.",
+            post_id: "demo_1",
+            candidate_group: "radar-sun-1830",
+          },
+          {
+            title: "Q4 SaaS Controller Close Survey: dual-control hash sign-off",
+            angle: "Actionable 3-point pre-close treasury checklist.",
+            market: "GLOBAL",
+            source_name: "Controller Close Survey",
+            source_url: "https://acmepay.example.com/fx-audit",
+            published_at: now.slice(0, 10),
+            heat_score: 82,
+            status: "drafted" as const,
+            reason: "Option C in Queue · high save/share format.",
+            post_id: "demo_2",
+            candidate_group: "radar-sun-1830",
+          },
+          {
+            title: "Generic Fed rate-cut commentary with no treasury FX delta",
+            angle: "Macro chatter without verifiable calculator hook.",
+            market: "US",
+            source_name: "Market Wire",
+            source_url: null,
+            published_at: now.slice(0, 10),
+            heat_score: 48,
+            status: "skipped_dup" as const,
+            reason: "Filtered out: low product relevance and overcrowded macro angle.",
+            post_id: null,
+            candidate_group: null,
+          },
+        ],
+      },
+    ],
+    atelier: [
+      {
+        id: "rad_demo_atelier_1",
+        brand_id: "atelier",
+        run_at: now,
+        market: "HK",
+        summary: "Tracked 9 local interior & timber humidity topics; shortlisted 2 craft notes aligned with Atelier Kōbō care guides.",
+        candidate_group: null,
+        created_by: "agent:threadsradar",
+        created_at: now,
+        topics: [
+          {
+            title: "冬春交替室內濕度跌破 45% 實木餐枱開裂案例",
+            angle: "摸枱底三條活榫伸縮縫即分真功夫，附濕度保養表。",
+            market: "HK",
+            source_name: "Atelier Craft Notes",
+            source_url: "https://atelierkobo.example.com/care-guide",
+            published_at: now.slice(0, 10),
+            heat_score: 88,
+            status: "drafted" as const,
+            reason: "High bookmark rate in HK interior audience.",
+            post_id: "atdemo_1",
+            candidate_group: null,
+          },
+          {
+            title: "全白 6500K 吸頂燈 vs 3000K 雙層次書房照明實測",
+            angle: "家居護眼實拍對比。",
+            market: "HK",
+            source_name: "Studio Lighting Lab",
+            source_url: "https://atelierkobo.example.com/lighting",
+            published_at: now.slice(0, 10),
+            heat_score: 79,
+            status: "watching" as const,
+            reason: "Queued for next week's slot.",
+            post_id: "atdemo_2",
+            candidate_group: null,
+          },
+        ],
+      },
+    ],
+  };
+}
+
+export function demoWebAnalytics() {
+  const now = new Date().toISOString();
+  return {
+    acme: {
+      brand_id: "acme",
+      window_days: 30,
+      configured_url: "https://acmepay.example.com/api/analytics/summary",
+      has_token: true,
+      source_mode: "pull" as const,
+      fetched_at: now,
+      error: null,
+      data: {
+        site_url: "https://acmepay.example.com",
+        window_days: 30,
+        totals: { visits: 418, tool_uses: 247, payment_opens: 34, payment_clicks: 11 },
+        by_source: [
+          { source: "threads", medium: "social", campaign: "threadsradar", visits: 214 },
+          { source: "threads", medium: "bio", campaign: "profile", visits: 86 },
+          { source: "direct", medium: "none", campaign: null, visits: 79 },
+          { source: "google", medium: "organic", campaign: null, visits: 39 },
+        ],
+        by_page: [
+          { path: "/spread-check", visits: 196, top_source: "threads" },
+          { path: "/fx-audit", visits: 138, top_source: "threads" },
+          { path: "/", visits: 84, top_source: "direct" },
+        ],
+        by_utm_content: [
+          { content: "mon-0830-swift-fee", source: "threads", campaign: "threadsradar", landing_path: "/spread-check", visits: 129 },
+          { content: "sun-1830-a", source: "threads", campaign: "threadsradar", landing_path: "/fx-audit", visits: 54 },
+          { content: "bio-link", source: "threads", campaign: "profile", landing_path: "/", visits: 86 },
+        ],
+        by_event: [
+          { event: "page_visit", label: "Page Visits", category: "visit", count: 418 },
+          { event: "calc_run", label: "FX Spread Calculator Runs", category: "tool", count: 247 },
+          { event: "tip_modal_open", label: "Checkout / Support Modal Opens", category: "payment_open", count: 34 },
+          { event: "tip_outbound_click", label: "Payment Checkout Click Attempts", category: "payment_click", count: 11 },
+        ],
+        notes: "Demo zero-PII conversion funnel (simulated offline).",
+      },
+    },
+    atelier: {
+      brand_id: "atelier",
+      window_days: 30,
+      configured_url: null,
+      has_token: false,
+      source_mode: "push" as const,
+      fetched_at: now,
+      error: null,
+      data: {
+        site_url: "https://atelierkobo.example.com",
+        window_days: 30,
+        totals: { visits: 184, tool_uses: 91, payment_opens: 19, payment_clicks: 6 },
+        by_source: [
+          { source: "threads", medium: "social", campaign: "craft-notes", visits: 118 },
+          { source: "direct", medium: "none", campaign: null, visits: 44 },
+          { source: "google", medium: "organic", campaign: null, visits: 22 },
+        ],
+        by_page: [
+          { path: "/care-guide", visits: 109, top_source: "threads" },
+          { path: "/lighting", visits: 47, top_source: "threads" },
+          { path: "/", visits: 28, top_source: "direct" },
+        ],
+        by_utm_content: [
+          { content: "th_solid_oak_35mm", source: "threads", campaign: "craft-notes", landing_path: "/care-guide", visits: 74 },
+          { content: "th_3000k_desk", source: "threads", campaign: "craft-notes", landing_path: "/lighting", visits: 44 },
+        ],
+        by_event: [
+          { event: "page_view", label: "Page Views", category: "visit", count: 184 },
+          { event: "tool_complete", label: "Care Checklist Completed", category: "tool", count: 91 },
+          { event: "tip_sheet_open", label: "Support Sheet Opened", category: "payment_open", count: 19 },
+          { event: "tip_hk15_click", label: "Tip Payment Click Attempts", category: "payment_click", count: 6 },
+        ],
+        notes: "Demo zero-PII conversion funnel (simulated offline).",
+      },
+    },
+  };
+}
+

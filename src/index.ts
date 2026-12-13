@@ -30,6 +30,8 @@ import {
 } from "./services/posts";
 import { publishDue, type PublisherDeps } from "./services/publisher";
 import { buildInsightsSummary, syncBrandInsights, syncPostInsights, syncRecentInsights, type InsightsDeps } from "./services/insights";
+import { listBrandRadarRuns, recordRadarRun } from "./services/radar";
+import { configureBrandWebAnalytics, getBrandWebAnalytics, pullBrandWebAnalytics, pushWebAnalyticsSnapshot } from "./services/web-analytics";
 import { buildAuthorizeUrl, completeOAuth, refreshTokens, tokenDecryptor } from "./services/accounts";
 
 const MAX_JSON_BYTES = 1024 * 1024;
@@ -196,11 +198,24 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
     if (method === "POST" && pathname === "/api/agent/insights/sync") {
       const r = await syncBrandInsights(insightsDeps(env, store), requireBrand(url), {
         days: daysParam(url),
-        limit: 20,
+        limit: 30,
         minAgeMs: 15 * 60_000,
       });
-      log("info", "insights_agent_sync", { brand_id: requireBrand(url), synced: r.synced, skipped: r.skipped, failed: r.failed });
+      log("info", "insights_agent_sync", { brand_id: requireBrand(url), synced: r.synced, native_synced: r.native_synced, skipped: r.skipped, failed: r.failed });
       return json(r);
+    }
+    if (method === "POST" && pathname === "/api/agent/radar/runs") {
+      return json(await recordRadarRun(store, principal, await readJson(req), new Date()), 201);
+    }
+    if (method === "GET" && pathname === "/api/agent/radar") {
+      const lim = Number(url.searchParams.get("limit") ?? "10");
+      return json(await listBrandRadarRuns(store, requireBrand(url), Number.isFinite(lim) ? lim : 10));
+    }
+    if (method === "POST" && pathname === "/api/agent/analytics/web") {
+      return json(await pushWebAnalyticsSnapshot(store, principal, await readJson(req), new Date()), 201);
+    }
+    if (method === "GET" && pathname === "/api/agent/analytics/web") {
+      return json(await getBrandWebAnalytics(store, requireBrand(url), daysParam(url)));
     }
     if (postId && !postId[2]) {
       if (method === "GET") {
@@ -237,6 +252,8 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
       threads_username: b.threads_username,
       connected: Boolean(b.token_ciphertext),
       token_expires_at: b.token_expires_at,
+      web_analytics_url: b.web_analytics_url ?? null,
+      web_analytics_has_token: Boolean(b.web_analytics_token_ciphertext),
     });
   }
   const policyAction = /^\/api\/human\/brands\/([\w-]+)\/policy\/(ack|reject)$/.exec(pathname);
@@ -248,14 +265,33 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
   if (brandInsightsRefresh && method === "POST") {
     const r = await syncBrandInsights(insightsDeps(env, store), brandInsightsRefresh[1] as string, {
       days: daysParam(url),
-      limit: 20,
+      limit: 30,
       actor: human.email,
     });
-    log("info", "insights_brand_sync", { brand_id: brandInsightsRefresh[1], actor: human.email, synced: r.synced, failed: r.failed });
+    log("info", "insights_brand_sync", { brand_id: brandInsightsRefresh[1], actor: human.email, synced: r.synced, native_synced: r.native_synced, failed: r.failed });
     return json(r);
+  }
+  const brandWebAnalyticsCfg = /^\/api\/human\/brands\/([\w-]+)\/web-analytics$/.exec(pathname);
+  if (brandWebAnalyticsCfg && method === "PUT") {
+    return json(await configureBrandWebAnalytics(store, human, brandWebAnalyticsCfg[1] as string, env.TOKEN_ENC_KEY, await readJson(req), new Date()));
+  }
+  const brandWebAnalyticsRefresh = /^\/api\/human\/brands\/([\w-]+)\/web-analytics\/refresh$/.exec(pathname);
+  if (brandWebAnalyticsRefresh && method === "POST") {
+    const b = await store.getBrand(brandWebAnalyticsRefresh[1] as string);
+    if (!b) return json({ error: "BRAND_NOT_FOUND" }, 404);
+    const view = await pullBrandWebAnalytics(store, b, env.TOKEN_ENC_KEY, { days: daysParam(url), actor: human.email });
+    log("info", "web_analytics_pull", { brand_id: b.id, actor: human.email, ok: !view.error, visits: view.data?.totals.visits ?? 0 });
+    return json(view);
   }
   if (method === "GET" && pathname === "/api/human/insights") {
     return json(await buildInsightsSummary(store, requireBrand(url), daysParam(url), new Date()));
+  }
+  if (method === "GET" && pathname === "/api/human/radar") {
+    const lim = Number(url.searchParams.get("limit") ?? "15");
+    return json(await listBrandRadarRuns(store, requireBrand(url), Number.isFinite(lim) ? lim : 15));
+  }
+  if (method === "GET" && pathname === "/api/human/web-analytics") {
+    return json(await getBrandWebAnalytics(store, requireBrand(url), daysParam(url)));
   }
   if (method === "GET" && pathname === "/api/human/posts") {
     const { from, to } = range(url);
@@ -324,6 +360,25 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
   return json({ error: "NOT_FOUND" }, 404);
 }
 
+async function syncConfiguredWebAnalytics(store: D1Store, env: Env, now: Date): Promise<{ checked: number; ok: number; failed: number }> {
+  const brands = await store.listConnectedBrands();
+  let checked = 0;
+  let ok = 0;
+  let failed = 0;
+  for (const b of brands) {
+    if (!b.web_analytics_url) continue;
+    checked++;
+    try {
+      const r = await pullBrandWebAnalytics(store, b, env.TOKEN_ENC_KEY, { days: 30, now });
+      if (!r.error) ok++;
+      else failed++;
+    } catch {
+      failed++;
+    }
+  }
+  return { checked, ok, failed };
+}
+
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
@@ -348,6 +403,7 @@ export default {
         Promise.all([
           refreshTokens({ store, threads, encKey: env.TOKEN_ENC_KEY, now }).then((r) => log("info", "token_refresh", r)),
           syncRecentInsights(insightsDeps(env, store), { days: 30, limit: 25 }).then((r) => log("info", "insights_daily_sync", r)),
+          syncConfiguredWebAnalytics(store, env, now).then((r) => log("info", "web_analytics_daily_sync", r)),
         ]),
       );
       return;
@@ -355,7 +411,12 @@ export default {
     const outcomes = await publishDue(publisherDeps(env, store));
     if (outcomes.length > 0) log("info", "publish_run", { outcomes });
     if (now.getUTCMinutes() === 0 && now.getUTCHours() % 6 === 0) {
-      ctx.waitUntil(syncRecentInsights(insightsDeps(env, store), { days: 30, limit: 20 }).then((r) => log("info", "insights_periodic_sync", r)));
+      ctx.waitUntil(
+        Promise.all([
+          syncRecentInsights(insightsDeps(env, store), { days: 30, limit: 20 }).then((r) => log("info", "insights_periodic_sync", r)),
+          syncConfiguredWebAnalytics(store, env, now).then((r) => log("info", "web_analytics_periodic_sync", r)),
+        ]),
+      );
     }
   },
 } satisfies ExportedHandler<Env>;

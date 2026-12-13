@@ -45,11 +45,34 @@ export interface MediaInsights {
   shares: number | null;
 }
 
+export interface UserThreadItem {
+  id: string;
+  media_type?: string;
+  text?: string;
+  timestamp?: string;
+  permalink?: string;
+  shortcode?: string;
+  topic_tag?: string;
+  is_quote_post?: boolean;
+}
+
+export interface UserInsights {
+  followers_count: number | null;
+  views: number | null;
+  clicks: number | null;
+}
+
 const INSIGHT_KEYS = ["views", "likes", "replies", "reposts", "quotes", "shares"] as const;
 const INSIGHT_METRIC_TIERS = [
   "views,likes,replies,reposts,quotes,shares",
   "views,likes,replies,reposts,quotes",
   "likes,replies,reposts,quotes",
+] as const;
+
+const USER_THREADS_FIELDS_TIERS = [
+  "id,media_type,text,timestamp,permalink,shortcode,topic_tag,is_quote_post",
+  "id,media_type,text,timestamp,permalink,shortcode,is_quote_post",
+  "id,media_type,text,timestamp,permalink",
 ] as const;
 
 type RawInsightEntry = {
@@ -73,6 +96,31 @@ export function parseMediaInsightsResponse(raw: { data?: RawInsightEntry[] } | n
     if (v !== null && Number.isFinite(v)) {
       out[item.name as keyof MediaInsights] = v;
     }
+  }
+  return out;
+}
+
+export function parseUserInsightsResponse(raw: { data?: RawInsightEntry[] } | null | undefined): Partial<UserInsights> {
+  const out: Partial<UserInsights> = {};
+  if (!raw || !Array.isArray(raw.data)) return out;
+  for (const item of raw.data) {
+    if (!item || typeof item.name !== "string") continue;
+    if (item.name !== "followers_count" && item.name !== "views" && item.name !== "clicks") continue;
+    let val: number | null = null;
+    if (typeof item.total_value?.value === "number" && Number.isFinite(item.total_value.value)) {
+      val = item.total_value.value;
+    } else if (Array.isArray(item.values) && item.values.length > 0) {
+      let sum = 0;
+      let any = false;
+      for (const pt of item.values) {
+        if (typeof pt?.value === "number" && Number.isFinite(pt.value)) {
+          sum += pt.value;
+          any = true;
+        }
+      }
+      if (any) val = item.name === "followers_count" ? (item.values[item.values.length - 1]?.value as number) : sum;
+    }
+    if (val !== null) out[item.name] = val;
   }
   return out;
 }
@@ -153,6 +201,88 @@ export class ThreadsClient {
   async getMedia(mediaId: string, token: string): Promise<{ id: string; text?: string; permalink?: string; timestamp?: string }> {
     const q = new URLSearchParams({ fields: "id,text,permalink,timestamp", access_token: token });
     return this.call(`${this.cfg.graphBase}/${encodeURIComponent(mediaId)}?${q}`);
+  }
+
+  /**
+   * Retrieve all top-level posts authored by the connected Threads account (`threads_basic`),
+   * including native posts published outside threadsgate. Automatically excludes REPOST_FACADE items.
+   */
+  async listUserThreads(
+    userId: string,
+    token: string,
+    opts: { sinceUnix?: number; limit?: number } = {},
+  ): Promise<UserThreadItem[]> {
+    const limit = Math.min(100, Math.max(1, opts.limit ?? 50));
+    let lastErr: unknown;
+    for (let i = 0; i < USER_THREADS_FIELDS_TIERS.length; i++) {
+      const q = new URLSearchParams({
+        fields: USER_THREADS_FIELDS_TIERS[i]!,
+        limit: String(limit),
+        access_token: token,
+      });
+      if (typeof opts.sinceUnix === "number" && Number.isFinite(opts.sinceUnix) && opts.sinceUnix > 1712991600) {
+        q.set("since", String(Math.floor(opts.sinceUnix)));
+      }
+      try {
+        const raw = await this.call<{ data?: UserThreadItem[] }>(
+          `${this.cfg.graphBase}/${encodeURIComponent(userId)}/threads?${q}`,
+        );
+        const items = Array.isArray(raw?.data) ? raw.data : [];
+        return items.filter((it) => it && typeof it.id === "string" && it.media_type !== "REPOST_FACADE");
+      } catch (err) {
+        lastErr = err;
+        if (!(err instanceof ThreadsApiError)) throw err;
+        const code = metaErrorCode(err.body);
+        const isAuthOrPerm = code === 10 || code === 190 || (code !== null && code >= 200 && code < 300);
+        if (err.status !== 400 || isAuthOrPerm || i === USER_THREADS_FIELDS_TIERS.length - 1) throw err;
+      }
+    }
+    throw lastErr;
+  }
+
+  /**
+   * Fetch account-level insights (`threads_manage_insights`):
+   * - `followers_count` (must NOT include since/until per Meta docs)
+   * - `views` & `clicks` over the requested window (degrades cleanly if unsupported).
+   */
+  async getUserInsights(
+    userId: string,
+    token: string,
+    opts: { sinceUnix?: number; untilUnix?: number } = {},
+  ): Promise<UserInsights> {
+    const out: UserInsights = { followers_count: null, views: null, clicks: null };
+    try {
+      const q = new URLSearchParams({ metric: "followers_count", access_token: token });
+      const raw = await this.call<{ data?: RawInsightEntry[] }>(
+        `${this.cfg.graphBase}/${encodeURIComponent(userId)}/threads_insights?${q}`,
+      );
+      const parsed = parseUserInsightsResponse(raw);
+      if (parsed.followers_count !== undefined) out.followers_count = parsed.followers_count;
+    } catch {
+      // Best-effort: follower count is optional
+    }
+    const metricTiers = ["views,clicks", "views"];
+    for (const metric of metricTiers) {
+      try {
+        const q = new URLSearchParams({ metric, access_token: token });
+        if (typeof opts.sinceUnix === "number" && opts.sinceUnix >= 1712991600) {
+          q.set("since", String(Math.floor(opts.sinceUnix)));
+        }
+        if (typeof opts.untilUnix === "number" && opts.untilUnix >= 1712991600) {
+          q.set("until", String(Math.floor(opts.untilUnix)));
+        }
+        const raw = await this.call<{ data?: RawInsightEntry[] }>(
+          `${this.cfg.graphBase}/${encodeURIComponent(userId)}/threads_insights?${q}`,
+        );
+        const parsed = parseUserInsightsResponse(raw);
+        if (parsed.views !== undefined) out.views = parsed.views;
+        if (parsed.clicks !== undefined) out.clicks = parsed.clicks;
+        break;
+      } catch (err) {
+        if (!(err instanceof ThreadsApiError) || err.status !== 400) break;
+      }
+    }
+    return out;
   }
 
   /**

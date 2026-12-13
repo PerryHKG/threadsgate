@@ -1,7 +1,7 @@
 import type { BrandPolicy } from "../src/core/policy";
 import type { InsightsPort } from "../src/services/insights";
 import type { ThreadsPort } from "../src/services/publisher";
-import type { MediaInsights } from "../src/threads/client";
+import type { MediaInsights, UserInsights, UserThreadItem } from "../src/threads/client";
 
 export const ACME_POLICY: BrandPolicy = {
   brand_id: "acme",
@@ -27,6 +27,8 @@ export class FakeThreads implements ThreadsPort, InsightsPort {
   readbackTransform: (t: string) => string = (t) => t;
   statusSeq: string[] = ["FINISHED"];
   insightsByMedia = new Map<string, MediaInsights | Error>();
+  userThreads: UserThreadItem[] = [];
+  userInsights: UserInsights = { followers_count: null, views: null, clicks: null };
   private publishCount = 0;
 
   async createContainer(userId: string, _token: string, p: Parameters<ThreadsPort["createContainer"]>[2]) {
@@ -60,6 +62,14 @@ export class FakeThreads implements ThreadsPort, InsightsPort {
     const entry = this.insightsByMedia.get(mediaId);
     if (entry instanceof Error) throw entry;
     return entry ?? { views: 0, likes: 0, replies: 0, reposts: 0, quotes: 0, shares: 0 };
+  }
+  async listUserThreads(userId: string): Promise<UserThreadItem[]> {
+    this.calls.push({ op: "list_threads", args: { userId } });
+    return this.userThreads.filter((it) => it.media_type !== "REPOST_FACADE");
+  }
+  async getUserInsights(userId: string): Promise<UserInsights> {
+    this.calls.push({ op: "user_insights", args: { userId } });
+    return { ...this.userInsights };
   }
   creates() {
     return this.calls.filter((c) => c.op === "create").map((c) => c.args as Record<string, unknown>);

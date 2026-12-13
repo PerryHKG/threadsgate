@@ -4,6 +4,15 @@ import type { Principal } from "../src/lib/auth";
 import { ackPolicy, approvePost, editPost, HttpError, ingestBatch, presentPost, publishNowPost, rejectPolicy, reopenPost, revokePost, upsertPolicy, type PostDeps } from "../src/services/posts";
 import { publishDue, type PublisherDeps } from "../src/services/publisher";
 import { buildInsightsSummary, syncBrandInsights, syncPostInsights, syncRecentInsights, type InsightsDeps } from "../src/services/insights";
+import { listBrandRadarRuns, recordRadarRun } from "../src/services/radar";
+import {
+  configureBrandWebAnalytics,
+  getBrandWebAnalytics,
+  normalizeWebAnalyticsPayload,
+  pullBrandWebAnalytics,
+  pushWebAnalyticsSnapshot,
+  validateAnalyticsUrl,
+} from "../src/services/web-analytics";
 import { parseMediaInsightsResponse, ThreadsApiError, ThreadsClient } from "../src/threads/client";
 import { tokenDecryptor } from "../src/services/accounts";
 import { ACME_POLICY, FakeThreads } from "./fixtures";
@@ -776,12 +785,163 @@ describe("threads insights scoreboard & top hooks export", () => {
     threads.insightsByMedia.set(mediaId, new ThreadsApiError("Missing scope", 400, false, { error: { code: 10 } }));
 
     const cronRes = await syncRecentInsights(insDeps, { days: 30, limit: 10 });
-    expect(cronRes).toEqual({ checked: 1, synced: 0, failed: 1 });
+    expect(cronRes).toEqual({ checked: 1, synced: 0, native_synced: 0, failed: 1 });
     const row = (await store.getPost(draft.post_id))!;
     expect(presentPost(row).insights?.error).toBe("MISSING_INSIGHTS_SCOPE");
     const summary = await buildInsightsSummary(store, "acme", 30, now());
     expect(summary.published_posts).toBe(1);
     expect(summary.synced_posts).toBe(0);
+  });
+
+  it("discovers native phone posts via GET /{user_id}/threads, excludes REPOST_FACADE, and keeps Maker-Checker posts ledger pure", async () => {
+    const managed = await seed(store, ["Managed hook via threadsgate.", TWO_F], "08:30", "2026-12-07");
+    await connect(store);
+    const pub = await publishNowPost(postDeps(store), pubDeps, HUMAN, managed.post_id, { content_sha256: managed.content_sha256 });
+    const managedMediaId = (JSON.parse(pub.post.published_json) as { media_id: string }[])[0]!.media_id;
+
+    threads.userThreads = [
+      { id: managedMediaId, media_type: "TEXT_POST", text: "Managed hook via threadsgate.", timestamp: now().toISOString(), permalink: "https://threads.com/p/managed" },
+      { id: "native_phone_1", media_type: "TEXT_POST", text: "Spontaneous phone post written on the train.", timestamp: now().toISOString(), permalink: "https://threads.com/p/native1", topic_tag: "FieldNotes" },
+      { id: "repost_ignored", media_type: "REPOST_FACADE", text: "Someone else's post", timestamp: now().toISOString() },
+    ];
+    threads.insightsByMedia.set(managedMediaId, { views: 300, likes: 5, replies: 1, reposts: 0, quotes: 0, shares: 0 });
+    threads.insightsByMedia.set("native_phone_1", { views: 2400, likes: 45, replies: 12, reposts: 6, quotes: 2, shares: 9 });
+    threads.userInsights = { followers_count: 512, views: 3100, clicks: 88 };
+
+    const res = await syncBrandInsights(insDeps, "acme", { days: 30 });
+    expect(res.synced).toBe(2);
+    expect(res.native_synced).toBe(1);
+    expect(res.summary.published_posts).toBe(2);
+    expect(res.summary.managed_posts).toBe(1);
+    expect(res.summary.native_posts).toBe(1);
+    expect(res.summary.account.followers_count).toBe(512);
+    expect(res.summary.account.link_clicks_30d).toBe(88);
+    expect(res.summary.top_hooks[0]!.source).toBe("native");
+    expect(res.summary.top_hooks[0]!.post_id).toBeNull();
+    expect(res.summary.top_hooks[0]!.media_id).toBe("native_phone_1");
+    expect(res.summary.totals.views).toBe(2700);
+    // Maker-Checker `posts` ledger remains strictly pure (only 1 governed post, 0 native rows mixed in)
+    expect(store.posts.size).toBe(1);
+  });
+
+  it("records and lists ThreadsRadar topic intelligence runs", async () => {
+    await seed(store);
+    const saved = await recordRadarRun(
+      store,
+      AGENT,
+      {
+        brand_id: "acme",
+        market: "US",
+        summary: "Found 2 high-signal fintech stories.",
+        candidate_group: "radar-us-1",
+        topics: [
+          {
+            title: "Treasury FX spread widening",
+            angle: "Compare 140 bps hidden spread against flat wire fee",
+            market: "US",
+            source_name: "Reuters",
+            source_url: "https://example.com/fx",
+            heat_score: 91,
+            status: "drafted",
+            reason: "Option A in queue",
+            candidate_group: "radar-us-1",
+          },
+          {
+            title: "Already covered topic",
+            angle: "Dup",
+            heat_score: 40,
+            status: "skipped_dup",
+            reason: "Duplicate of last week",
+          },
+        ],
+      },
+      now(),
+    );
+    expect(saved.topics).toHaveLength(2);
+    expect(saved.topics[0]!.heat_score).toBe(91);
+    const list = await listBrandRadarRuns(store, "acme", 10);
+    expect(list).toHaveLength(1);
+    expect(list[0]!.candidate_group).toBe("radar-us-1");
+  });
+
+  it("enforces human-only web analytics connector config, blocks SSRF URLs, and normalizes payment funnel metrics", async () => {
+    await seed(store);
+    // Agent cannot configure or mutate external pull URLs (SSRF separation of duties)
+    await expectHttp(
+      configureBrandWebAnalytics(store, AGENT, "acme", KEY, { web_analytics_url: "https://analytics.example.com/summary" }, now()),
+      403,
+      "FORBIDDEN",
+    );
+    // Private / non-HTTPS URLs rejected
+    for (const bad of ["http://example.com/api", "https://127.0.0.1/api", "https://169.254.169.254/latest", "https://localhost:8787/api", "https://db.internal/stats"]) {
+      expect(() => validateAnalyticsUrl(bad)).toThrow(HttpError);
+    }
+
+    // Human configures valid HTTPS endpoint with AES-GCM encrypted Bearer token
+    const cfg = await configureBrandWebAnalytics(
+      store,
+      HUMAN,
+      "acme",
+      KEY,
+      { web_analytics_url: "https://analytics.example.com/api/summary", bearer_token: "secret-read-key" },
+      now(),
+    );
+    expect(cfg).toEqual({ configured_url: "https://analytics.example.com/api/summary", has_token: true });
+
+    const brand = (await store.getBrand("acme"))!;
+    expect(brand.web_analytics_token_ciphertext).not.toBe("secret-read-key");
+
+    // Server-to-server pull sends decrypted Bearer token and normalizes compact site summary into conversion funnel
+    let capturedAuth = "";
+    const pulled = await pullBrandWebAnalytics(store, brand, KEY, {
+      days: 30,
+      now: now(),
+      fetcher: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        capturedAuth = (init?.headers as Record<string, string>)?.authorization ?? "";
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            days: 30,
+            bySource: [{ utm_source: "threads", utm_medium: "social", utm_campaign: "us", visits: 18 }],
+            byPage: [{ landing_path: "/global-salary/nyc-vs-london", visits: 12, utm_source: "threads" }],
+            byContent: [{ utm_content: "ny-vp-a", utm_source: "threads", landing_path: "/global-salary/nyc-vs-london", visits: 9 }],
+            byEvent: [
+              { event_name: "page_visit", count: 18 },
+              { event_name: "calc_run", count: 11 },
+              { event_name: "tip_modal_open", count: 4 },
+              { event_name: "tip_outbound_click", count: 2 },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch,
+    });
+    expect(capturedAuth).toBe("Bearer secret-read-key");
+    expect(pulled.error).toBeNull();
+    expect(pulled.data?.totals).toEqual({ visits: 18, tool_uses: 11, payment_opens: 4, payment_clicks: 2 });
+    expect(pulled.data?.by_page[0]!.path).toBe("/global-salary/nyc-vs-london");
+
+    // Agent push mode also works for sites without a pull endpoint
+    const pushed = await pushWebAnalyticsSnapshot(
+      store,
+      AGENT,
+      {
+        brand_id: "acme",
+        window_days: 14,
+        site_url: "https://acme.example.com",
+        byEvent: [
+          { event_name: "page_view", count: 23 },
+          { event_name: "tool_complete", count: 28 },
+          { event_name: "tip_sheet_open", count: 4 },
+          { event_name: "tip_hk15_click", count: 1 },
+        ],
+      },
+      now(),
+    );
+    expect(pushed.data?.totals).toEqual({ visits: 23, tool_uses: 28, payment_opens: 4, payment_clicks: 1 });
+    const loaded = await getBrandWebAnalytics(store, "acme", 14);
+    expect(loaded.data?.totals.payment_clicks).toBe(1);
+    expect(normalizeWebAnalyticsPayload({ byEvent: [{ event_name: "page_visit", count: 5 }] }, 30).totals.visits).toBe(5);
   });
 });
 

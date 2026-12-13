@@ -84,11 +84,39 @@ Determine the target `(local_date, slot)` and deterministic identifiers:
 
 ---
 
-## Step 4 — Push Candidate Group to `threadsgate` & Output Run Summary
+## Step 4 — Push Candidate Group & Radar Intelligence Feed to `threadsgate`
 
 1. Upload each sanitized card (`PUT /api/agent/media`) and submit the batch (`POST /api/agent/batches`) — or run `studio_pipeline.py push --build-dir <out_dir> --url "$THREADSGATE_URL"`.
 2. Confirm `results[]` reports `0` P0 findings and `candidate_group` set on all `3` drafts.
-3. Keep the run output concise (built for 30-second mobile review):
+3. **Publish Discovered Topics to the `Radar` Header Tab (`POST /api/agent/radar/runs`)**:
+   Send the full list of scored signals (the `3` drafted winners linked via `post_id` + `candidate_group`, plus top skipped/watching signals with `reason`) so the human reviewer can inspect ThreadsRadar's findings directly inside `threadsgate`:
+   ```bash
+   curl -fsSL -X POST "$THREADSGATE_URL/api/agent/radar/runs" \
+     -H "Authorization: Bearer $THREADSGATE_AGENT_API_KEY" \
+     -H "Content-Type: application/json" \
+     -d '{
+       "brand_id": "<brand_id>",
+       "market": "<market_gl>",
+       "summary": "Scanned N signals (<=7d); drafted 3 Pick-1-of-3 options.",
+       "candidate_group": "<candidate_group>",
+       "topics": [
+         {
+           "title": "<headline>",
+           "angle": "<one-line hook + calculator delta>",
+           "market": "<market_gl>",
+           "source_name": "<publisher>",
+           "source_url": "<https://...>",
+           "published_at": "<YYYY-MM-DD>",
+           "heat_score": 92,
+           "status": "drafted",
+           "reason": "Option A in Queue · grounded in brand calculator",
+           "post_id": "<post_id_from_batch>",
+           "candidate_group": "<candidate_group>"
+         }
+       ]
+     }'
+   ```
+4. Keep the run output concise (built for 30-second mobile review):
    - Target slot (brand timezone + US/UK equivalent) & `candidate_group`
    - One bullet per option (`Option A`, `Option B`, `Option C`): news hook (`YYYY-MM-DD`), headline metric, and target UTM landing page
-   - Direct review link: `${THREADSGATE_URL}/app/?brand=<brand_id>`
+   - Direct review links: `${THREADSGATE_URL}/app/?brand=<brand_id>` (`Queue`) and `${THREADSGATE_URL}/app/?brand=<brand_id>&tab=radar` (`Radar`)

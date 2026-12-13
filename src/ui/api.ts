@@ -9,10 +9,11 @@ import { inspectMetadataMarkers, sniffImageExt, type ImageExt } from "../core/me
 import { policyHash, type BrandPolicy } from "../core/policy";
 import { slotToUtcIso, utcToLocal } from "../core/schedule";
 import type { BrandSummary } from "../store";
-import { ACME_DEMO_POLICY, ATELIER_DEMO_POLICY, demoPosts } from "./demo-data";
+import { ACME_DEMO_POLICY, ATELIER_DEMO_POLICY, demoNativePosts, demoPosts, demoRadarRuns, demoWebAnalytics } from "./demo-data";
 
 export type { BrandSummary };
 export type Status = "DRAFT" | "APPROVED" | "PUBLISHING" | "PUBLISHED" | "FAILED" | "RECONCILE_MISMATCH" | "REVOKED";
+export type PostOrigin = "threadsgate" | "native";
 
 export interface PostInsights {
   media_id: string;
@@ -27,7 +28,9 @@ export interface PostInsights {
 }
 
 export interface HookRanking {
-  post_id: string;
+  post_id: string | null;
+  media_id: string;
+  source: PostOrigin;
   scheduled_at: string;
   topic_tag: string | null;
   hook: string;
@@ -45,12 +48,22 @@ export interface TopicPerformance {
   avg_score: number;
 }
 
+export interface AccountProfileSummary {
+  followers_count: number | null;
+  profile_views_30d: number | null;
+  link_clicks_30d: number | null;
+  updated_at: string | null;
+}
+
 export interface InsightsSummary {
   brand_id: string;
   days: number;
   published_posts: number;
+  managed_posts: number;
+  native_posts: number;
   synced_posts: number;
   last_synced_at: string | null;
+  account: AccountProfileSummary;
   totals: {
     views: number;
     likes: number;
@@ -60,7 +73,63 @@ export interface InsightsSummary {
     shares: number;
   };
   top_hooks: HookRanking[];
+  all_posts: HookRanking[];
   by_topic: TopicPerformance[];
+}
+
+export type RadarTopicStatus = "drafted" | "skipped_dup" | "parked" | "watching";
+
+export interface RadarTopic {
+  title: string;
+  angle: string;
+  market: string | null;
+  source_name: string | null;
+  source_url: string | null;
+  published_at: string | null;
+  heat_score: number | null;
+  status: RadarTopicStatus;
+  reason: string | null;
+  post_id: string | null;
+  candidate_group: string | null;
+}
+
+export interface RadarRunView {
+  id: string;
+  brand_id: string;
+  run_at: string;
+  market: string | null;
+  summary: string | null;
+  candidate_group: string | null;
+  topics: RadarTopic[];
+  created_by: string;
+  created_at: string;
+}
+
+export interface WebAnalyticsPayload {
+  site_url: string | null;
+  window_days: number;
+  totals: {
+    visits: number;
+    tool_uses: number;
+    payment_opens: number;
+    payment_clicks: number;
+  };
+  by_source: Array<{ source: string; medium: string | null; campaign: string | null; visits: number }>;
+  by_page: Array<{ path: string; visits: number; top_source: string | null }>;
+  by_utm_content: Array<{ content: string; source: string | null; campaign: string | null; landing_path: string | null; visits: number }>;
+  by_event: Array<{ event: string; label: string | null; category: string | null; count: number }>;
+  notes: string | null;
+}
+
+export interface WebAnalyticsView {
+  brand_id: string;
+  window_days: number;
+  configured_url: string | null;
+  has_token: boolean;
+  source_mode: "pull" | "push" | null;
+  fetched_at: string | null;
+  error: string | null;
+  data: WebAnalyticsPayload | null;
 }
 
 export interface Post {
@@ -102,6 +171,8 @@ export interface Brand {
   pending_since: string | null;
   threads_username: string | null;
   connected: boolean;
+  web_analytics_url?: string | null;
+  web_analytics_has_token?: boolean;
 }
 
 export interface AuditItem {
@@ -152,7 +223,14 @@ export interface Api {
   posts(brandId: string, from: string, to: string): Promise<Post[]>;
   insights(brandId: string, days?: number): Promise<InsightsSummary>;
   refreshPostInsights(id: string): Promise<Post>;
-  refreshBrandInsights(brandId: string, days?: number): Promise<{ synced: number; skipped?: number; failed: number; summary: InsightsSummary }>;
+  refreshBrandInsights(
+    brandId: string,
+    days?: number,
+  ): Promise<{ synced: number; native_synced?: number; skipped?: number; failed: number; summary: InsightsSummary }>;
+  radarRuns(brandId: string, limit?: number): Promise<RadarRunView[]>;
+  webAnalytics(brandId: string, days?: number): Promise<WebAnalyticsView>;
+  configureWebAnalytics(brandId: string, cfg: { web_analytics_url: string; bearer_token?: string }): Promise<{ configured_url: string | null; has_token: boolean }>;
+  refreshWebAnalytics(brandId: string, days?: number): Promise<WebAnalyticsView>;
   patch(id: string, p: Patch): Promise<Post>;
   approve(id: string, sha: string): Promise<Post>;
   revoke(id: string): Promise<Post>;
@@ -200,10 +278,31 @@ export class HttpApi implements Api {
   }
   refreshBrandInsights(brandId: string, days = 30) {
     const q = new URLSearchParams({ days: String(days) });
-    return this.call<{ synced: number; skipped?: number; failed: number; summary: InsightsSummary }>(
+    return this.call<{ synced: number; native_synced?: number; skipped?: number; failed: number; summary: InsightsSummary }>(
       `/api/human/brands/${encodeURIComponent(brandId)}/insights/refresh?${q}`,
       { method: "POST", body: "{}" },
     );
+  }
+  radarRuns(brandId: string, limit = 15) {
+    const q = new URLSearchParams({ brand: brandId, limit: String(limit) });
+    return this.call<RadarRunView[]>(`/api/human/radar?${q}`);
+  }
+  webAnalytics(brandId: string, days = 30) {
+    const q = new URLSearchParams({ brand: brandId, days: String(days) });
+    return this.call<WebAnalyticsView>(`/api/human/web-analytics?${q}`);
+  }
+  configureWebAnalytics(brandId: string, cfg: { web_analytics_url: string; bearer_token?: string }) {
+    return this.call<{ configured_url: string | null; has_token: boolean }>(
+      `/api/human/brands/${encodeURIComponent(brandId)}/web-analytics`,
+      { method: "PUT", body: JSON.stringify(cfg) },
+    );
+  }
+  refreshWebAnalytics(brandId: string, days = 30) {
+    const q = new URLSearchParams({ days: String(days) });
+    return this.call<WebAnalyticsView>(`/api/human/brands/${encodeURIComponent(brandId)}/web-analytics/refresh?${q}`, {
+      method: "POST",
+      body: "{}",
+    });
   }
   patch(id: string, p: Patch) {
     return this.call<Post>(`/api/human/posts/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(p) });
@@ -488,19 +587,33 @@ export class DemoApi implements Api {
     this.audit_(p, "publish.done", { simulated: true });
     return { outcome: { post_id: p.id, result: "PUBLISHED" }, post: this.clone(p) };
   }
+  private nativePosts = demoNativePosts();
+  private radarMap: Record<string, RadarRunView[]> = demoRadarRuns();
+  private webMap: Record<string, WebAnalyticsView> = demoWebAnalytics();
+
   async insights(brandId: string, days = 30): Promise<InsightsSummary> {
     await this.ready;
     const published = [...this.store.values()].filter(
       (p) => p.brand_id === brandId && (p.status === "PUBLISHED" || p.status === "RECONCILE_MISMATCH"),
     );
+    const native = this.nativePosts.filter((n) => n.brand_id === brandId);
     const totals = { views: 0, likes: 0, replies: 0, reposts: 0, quotes: 0, shares: 0 };
     const topHooks: HookRanking[] = [];
     const topicAgg = new Map<string, { posts: number; views: number; engagements: number; scoreSum: number }>();
     let synced = 0;
     let lastSynced: string | null = null;
-    for (const p of published) {
-      const m = p.insights;
-      if (!m) continue;
+
+    const pushRow = (entry: {
+      post_id: string | null;
+      media_id: string;
+      source: PostOrigin;
+      scheduled_at: string;
+      topic_tag: string | null;
+      hook: string;
+      permalink: string | null;
+      metrics: PostInsights;
+    }) => {
+      const m = entry.metrics;
       synced++;
       if (!lastSynced || m.fetched_at > lastSynced) lastSynced = m.fetched_at;
       const views = m.views ?? 0;
@@ -517,25 +630,59 @@ export class DemoApi implements Api {
       totals.quotes += quotes;
       totals.shares += shares;
       const score = Math.round((replies * 4 + reposts * 3 + quotes * 3 + shares * 3 + likes + views * 0.02) * 10) / 10;
-      const hook = (p.segments[0]?.text ?? "").split("\n").find((l) => l.trim())?.trim().slice(0, 180) ?? "";
       topHooks.push({
-        post_id: p.id,
-        scheduled_at: p.scheduled_at,
-        topic_tag: p.topic_tag,
-        hook,
-        permalink: p.published[0]?.permalink ?? null,
+        ...entry,
         score,
         engagement_rate: views > 0 ? Math.round((engagements / views) * 10000) / 10000 : null,
-        metrics: { ...m },
       });
-      const tk = p.topic_tag ?? "(untagged)";
+      const tk = entry.topic_tag ?? "(untagged)";
       const cur = topicAgg.get(tk) ?? { posts: 0, views: 0, engagements: 0, scoreSum: 0 };
       cur.posts += 1;
       cur.views += views;
       cur.engagements += engagements;
       cur.scoreSum += score;
       topicAgg.set(tk, cur);
+    };
+
+    for (const p of published) {
+      if (!p.insights) continue;
+      const hook = (p.segments[0]?.text ?? "").split("\n").find((l) => l.trim())?.trim().slice(0, 180) ?? "";
+      pushRow({
+        post_id: p.id,
+        media_id: p.insights.media_id || `demo-${p.id}-0`,
+        source: "threadsgate",
+        scheduled_at: p.scheduled_at,
+        topic_tag: p.topic_tag,
+        hook,
+        permalink: p.published[0]?.permalink ?? null,
+        metrics: { ...p.insights },
+      });
     }
+
+    const nowIso = new Date().toISOString();
+    for (const n of native) {
+      pushRow({
+        post_id: null,
+        media_id: n.media_id,
+        source: "native",
+        scheduled_at: n.published_at,
+        topic_tag: n.topic_tag,
+        hook: n.hook,
+        permalink: n.permalink,
+        metrics: {
+          media_id: n.media_id,
+          views: n.views,
+          likes: n.likes,
+          replies: n.replies,
+          reposts: n.reposts,
+          quotes: n.quotes,
+          shares: n.shares,
+          fetched_at: nowIso,
+          error: null,
+        },
+      });
+    }
+
     topHooks.sort((a, b) => b.score - a.score);
     const byTopic: TopicPerformance[] = [...topicAgg.entries()].map(([topic_tag, v]) => ({
       topic_tag,
@@ -547,11 +694,20 @@ export class DemoApi implements Api {
     return {
       brand_id: brandId,
       days,
-      published_posts: published.length,
+      published_posts: published.length + native.length,
+      managed_posts: published.length,
+      native_posts: native.length,
       synced_posts: synced,
       last_synced_at: lastSynced,
+      account: {
+        followers_count: brandId === "acme" ? 1280 : 640,
+        profile_views_30d: totals.views + 420,
+        link_clicks_30d: brandId === "acme" ? 312 : 128,
+        updated_at: lastSynced ?? nowIso,
+      },
       totals,
       top_hooks: topHooks.slice(0, 10),
+      all_posts: topHooks,
       by_topic: byTopic,
     };
   }
@@ -576,13 +732,66 @@ export class DemoApi implements Api {
   async refreshBrandInsights(brandId: string, days = 30) {
     await this.ready;
     let synced = 0;
+    let nativeSynced = 0;
     for (const p of this.store.values()) {
       if (p.brand_id === brandId && (p.status === "PUBLISHED" || p.status === "RECONCILE_MISMATCH")) {
         await this.refreshPostInsights(p.id);
         synced++;
       }
     }
-    return { synced, skipped: 0, failed: 0, summary: await this.insights(brandId, days) };
+    for (const n of this.nativePosts) {
+      if (n.brand_id === brandId) {
+        n.views += 28;
+        n.likes += 2;
+        synced++;
+        nativeSynced++;
+      }
+    }
+    return { synced, native_synced: nativeSynced, skipped: 0, failed: 0, summary: await this.insights(brandId, days) };
+  }
+  async radarRuns(brandId: string): Promise<RadarRunView[]> {
+    await this.ready;
+    return JSON.parse(JSON.stringify(this.radarMap[brandId] ?? [])) as RadarRunView[];
+  }
+  async webAnalytics(brandId: string, days = 30): Promise<WebAnalyticsView> {
+    await this.ready;
+    const found = this.webMap[brandId];
+    if (found) return JSON.parse(JSON.stringify(found)) as WebAnalyticsView;
+    return { brand_id: brandId, window_days: days, configured_url: null, has_token: false, source_mode: null, fetched_at: null, error: null, data: null };
+  }
+  async configureWebAnalytics(brandId: string, cfg: { web_analytics_url: string; bearer_token?: string }) {
+    await this.ready;
+    const cur = this.webMap[brandId] ?? {
+      brand_id: brandId,
+      window_days: 30,
+      configured_url: null,
+      has_token: false,
+      source_mode: "pull" as const,
+      fetched_at: new Date().toISOString(),
+      error: null,
+      data: null,
+    };
+    cur.configured_url = cfg.web_analytics_url.trim() || null;
+    cur.has_token = Boolean(cfg.bearer_token?.trim());
+    this.webMap[brandId] = cur;
+    return { configured_url: cur.configured_url, has_token: cur.has_token };
+  }
+  async refreshWebAnalytics(brandId: string, days = 30): Promise<WebAnalyticsView> {
+    await this.ready;
+    const cur = await this.webAnalytics(brandId, days);
+    if (cur.data) {
+      cur.data.totals.visits += 7;
+      cur.data.totals.tool_uses += 4;
+      cur.data.totals.payment_clicks += 1;
+      for (const ev of cur.data.by_event) {
+        if (ev.category === "visit") ev.count += 7;
+        else if (ev.category === "tool") ev.count += 4;
+        else if (ev.category === "payment_click") ev.count += 1;
+      }
+      cur.fetched_at = new Date().toISOString();
+      this.webMap[brandId] = cur;
+    }
+    return cur;
   }
   async audit(id: string) {
     await this.ready;

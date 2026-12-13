@@ -23,6 +23,9 @@ export interface BrandRow {
   pending_since: string | null;
   policy_acked_by: string | null;
   policy_acked_at: string | null;
+  web_analytics_url?: string | null;
+  web_analytics_token_ciphertext?: string | null;
+  web_analytics_token_iv?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -96,9 +99,56 @@ export interface BrandSummary {
   approved_count: number;
 }
 
+export interface AccountPostRow {
+  brand_id: string;
+  media_id: string;
+  managed_post_id: string | null;
+  source: "threadsgate" | "native";
+  media_type: string | null;
+  text: string;
+  topic_tag: string | null;
+  permalink: string | null;
+  published_at: string;
+  insights_json: string | null;
+  insights_updated_at: string | null;
+  synced_at: string;
+}
+
+export interface AccountProfileRow {
+  brand_id: string;
+  followers_count: number | null;
+  profile_views_30d: number | null;
+  link_clicks_30d: number | null;
+  raw_json: string | null;
+  updated_at: string;
+}
+
+export interface RadarRunRow {
+  id: string;
+  brand_id: string;
+  run_at: string;
+  market: string | null;
+  summary: string | null;
+  topics_json: string;
+  candidate_group: string | null;
+  created_by: string;
+  created_at: string;
+}
+
+export interface WebAnalyticsSnapshotRow {
+  brand_id: string;
+  window_days: number;
+  site_url: string | null;
+  source_mode: "pull" | "push";
+  payload_json: string;
+  fetched_at: string;
+  error: string | null;
+}
+
 export interface Store {
   getBrand(id: string): Promise<BrandRow | null>;
   listBrands(): Promise<BrandSummary[]>;
+  listConnectedBrands(): Promise<BrandRow[]>;
   /** Create a brand whose active policy is not yet acknowledged by a human. No-op if it exists. */
   createBrand(b: Pick<BrandRow, "id" | "display_name" | "timezone" | "policy_json" | "policy_sha256">, now: string): Promise<boolean>;
   /** Record a proposed policy; the active policy is untouched until a human acknowledges it. */
@@ -113,6 +163,11 @@ export interface Store {
   setBrandToken(
     id: string,
     t: { token_ciphertext: string; token_iv: string; token_expires_at: string; token_refreshed_at: string; threads_user_id?: string; threads_username?: string | null },
+    now: string,
+  ): Promise<void>;
+  setBrandWebAnalytics(
+    id: string,
+    cfg: { web_analytics_url: string | null; web_analytics_token_ciphertext: string | null; web_analytics_token_iv: string | null },
     now: string,
   ): Promise<void>;
   listBrandsNeedingRefresh(refreshedBefore: string): Promise<BrandRow[]>;
@@ -147,6 +202,17 @@ export interface Store {
   countPublishedSince(brandId: string, sinceIso: string): Promise<number>;
   updateInsights(postId: string, insightsJson: string, at: string): Promise<void>;
   listPublishedForInsights(brandId: string | null, sinceIso: string, limit: number): Promise<PostRow[]>;
+
+  upsertAccountPost(row: AccountPostRow): Promise<void>;
+  listAccountPosts(brandId: string, sinceIso: string, limit: number): Promise<AccountPostRow[]>;
+  upsertAccountProfile(row: AccountProfileRow): Promise<void>;
+  getAccountProfile(brandId: string): Promise<AccountProfileRow | null>;
+
+  insertRadarRun(row: RadarRunRow): Promise<void>;
+  listRadarRuns(brandId: string, limit: number): Promise<RadarRunRow[]>;
+
+  upsertWebAnalyticsSnapshot(row: WebAnalyticsSnapshotRow): Promise<void>;
+  getWebAnalyticsSnapshot(brandId: string, windowDays: number): Promise<WebAnalyticsSnapshotRow | null>;
 
   audit(e: AuditEntry): Promise<void>;
   listAudit(postId: string): Promise<AuditEntry[]>;
@@ -481,5 +547,145 @@ export class D1Store implements Store {
       .bind(postId)
       .all<{ brand_id: string | null; post_id: string | null; actor: string; action: string; content_sha256: string | null; detail_json: string; at: string }>();
     return r.results.map((row) => ({ ...row, detail: JSON.parse(row.detail_json) as Record<string, unknown> }));
+  }
+
+  async listConnectedBrands(): Promise<BrandRow[]> {
+    const r = await this.db
+      .prepare("SELECT * FROM brands WHERE token_ciphertext IS NOT NULL OR web_analytics_url IS NOT NULL ORDER BY id ASC")
+      .all<BrandRow>();
+    return r.results;
+  }
+
+  async setBrandWebAnalytics(
+    id: string,
+    cfg: { web_analytics_url: string | null; web_analytics_token_ciphertext: string | null; web_analytics_token_iv: string | null },
+    now: string,
+  ): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE brands
+         SET web_analytics_url = ?, web_analytics_token_ciphertext = ?, web_analytics_token_iv = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .bind(cfg.web_analytics_url, cfg.web_analytics_token_ciphertext, cfg.web_analytics_token_iv, now, id)
+      .run();
+  }
+
+  async upsertAccountPost(row: AccountPostRow): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO account_posts (brand_id, media_id, managed_post_id, source, media_type, text, topic_tag, permalink, published_at, insights_json, insights_updated_at, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(brand_id, media_id) DO UPDATE SET
+           managed_post_id = COALESCE(excluded.managed_post_id, account_posts.managed_post_id),
+           source = CASE WHEN excluded.source = 'threadsgate' OR account_posts.source = 'threadsgate' THEN 'threadsgate' ELSE 'native' END,
+           media_type = COALESCE(excluded.media_type, account_posts.media_type),
+           text = CASE WHEN length(excluded.text) > 0 THEN excluded.text ELSE account_posts.text END,
+           topic_tag = COALESCE(excluded.topic_tag, account_posts.topic_tag),
+           permalink = COALESCE(excluded.permalink, account_posts.permalink),
+           published_at = excluded.published_at,
+           insights_json = COALESCE(excluded.insights_json, account_posts.insights_json),
+           insights_updated_at = COALESCE(excluded.insights_updated_at, account_posts.insights_updated_at),
+           synced_at = excluded.synced_at`,
+      )
+      .bind(
+        row.brand_id,
+        row.media_id,
+        row.managed_post_id,
+        row.source,
+        row.media_type,
+        row.text,
+        row.topic_tag,
+        row.permalink,
+        row.published_at,
+        row.insights_json,
+        row.insights_updated_at,
+        row.synced_at,
+      )
+      .run();
+  }
+
+  async listAccountPosts(brandId: string, sinceIso: string, limit: number): Promise<AccountPostRow[]> {
+    const r = await this.db
+      .prepare(
+        `SELECT * FROM account_posts
+         WHERE brand_id = ? AND published_at >= ?
+         ORDER BY published_at DESC, media_id DESC LIMIT ?`,
+      )
+      .bind(brandId, sinceIso, limit)
+      .all<AccountPostRow>();
+    return r.results;
+  }
+
+  async upsertAccountProfile(row: AccountProfileRow): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO account_profiles (brand_id, followers_count, profile_views_30d, link_clicks_30d, raw_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(brand_id) DO UPDATE SET
+           followers_count = COALESCE(excluded.followers_count, account_profiles.followers_count),
+           profile_views_30d = COALESCE(excluded.profile_views_30d, account_profiles.profile_views_30d),
+           link_clicks_30d = COALESCE(excluded.link_clicks_30d, account_profiles.link_clicks_30d),
+           raw_json = COALESCE(excluded.raw_json, account_profiles.raw_json),
+           updated_at = excluded.updated_at`,
+      )
+      .bind(row.brand_id, row.followers_count, row.profile_views_30d, row.link_clicks_30d, row.raw_json, row.updated_at)
+      .run();
+  }
+
+  async getAccountProfile(brandId: string): Promise<AccountProfileRow | null> {
+    return this.db.prepare("SELECT * FROM account_profiles WHERE brand_id = ?").bind(brandId).first<AccountProfileRow>();
+  }
+
+  async insertRadarRun(row: RadarRunRow): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO radar_runs (id, brand_id, run_at, market, summary, topics_json, candidate_group, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           run_at = excluded.run_at,
+           market = excluded.market,
+           summary = excluded.summary,
+           topics_json = excluded.topics_json,
+           candidate_group = excluded.candidate_group`,
+      )
+      .bind(row.id, row.brand_id, row.run_at, row.market, row.summary, row.topics_json, row.candidate_group, row.created_by, row.created_at)
+      .run();
+  }
+
+  async listRadarRuns(brandId: string, limit: number): Promise<RadarRunRow[]> {
+    const r = await this.db
+      .prepare("SELECT * FROM radar_runs WHERE brand_id = ? ORDER BY run_at DESC, created_at DESC LIMIT ?")
+      .bind(brandId, limit)
+      .all<RadarRunRow>();
+    return r.results;
+  }
+
+  async upsertWebAnalyticsSnapshot(row: WebAnalyticsSnapshotRow): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO web_analytics_snapshots (brand_id, window_days, site_url, source_mode, payload_json, fetched_at, error)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(brand_id, window_days) DO UPDATE SET
+           site_url = excluded.site_url,
+           source_mode = excluded.source_mode,
+           payload_json = excluded.payload_json,
+           fetched_at = excluded.fetched_at,
+           error = excluded.error`,
+      )
+      .bind(row.brand_id, row.window_days, row.site_url, row.source_mode, row.payload_json, row.fetched_at, row.error)
+      .run();
+  }
+
+  async getWebAnalyticsSnapshot(brandId: string, windowDays: number): Promise<WebAnalyticsSnapshotRow | null> {
+    const exact = await this.db
+      .prepare("SELECT * FROM web_analytics_snapshots WHERE brand_id = ? AND window_days = ?")
+      .bind(brandId, windowDays)
+      .first<WebAnalyticsSnapshotRow>();
+    if (exact) return exact;
+    return this.db
+      .prepare("SELECT * FROM web_analytics_snapshots WHERE brand_id = ? ORDER BY fetched_at DESC LIMIT 1")
+      .bind(brandId)
+      .first<WebAnalyticsSnapshotRow>();
   }
 }

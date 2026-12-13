@@ -18,9 +18,14 @@ import {
   type InsightsSummary,
   type Post,
   type PostInsights,
+  type RadarRunView,
+  type WebAnalyticsView,
 } from "./api";
+import { renderAnalyticsView, renderRadarView, type AnalyticsOriginFilter } from "./control-tower";
 import { append, clear, h, icon } from "./dom";
 import { addDays, defaultWeekStart, mondayOf, weekRange } from "./week";
+
+type AppTab = "queue" | "radar" | "analytics";
 
 interface Draft {
   segments: Segment[];
@@ -38,10 +43,15 @@ interface LightboxState {
 interface State {
   api: Api;
   me: string;
+  tab: AppTab;
   brands: BrandSummary[];
   brandMenuOpen: boolean;
   brand: Brand | null;
   insights: InsightsSummary | null;
+  radarRuns: RadarRunView[];
+  webAnalytics: WebAnalyticsView | null;
+  analyticsFilter: AnalyticsOriginFilter;
+  webConfigOpen: boolean;
   weekStart: string;
   posts: Post[];
   selectedId: string | null;
@@ -66,14 +76,21 @@ const STATUS_LABEL: Record<string, string> = {
 const params = new URLSearchParams(location.search);
 const isDemo =
   params.has("demo") || location.pathname.startsWith("/demo/") || (globalThis as { THREADSGATE_DEMO?: boolean }).THREADSGATE_DEMO === true;
+const initialTabParam = params.get("tab");
+const initialTab: AppTab = initialTabParam === "radar" || initialTabParam === "analytics" ? initialTabParam : "queue";
 
 const state: State = {
   api: isDemo ? new DemoApi() : new HttpApi(),
   me: "",
+  tab: initialTab,
   brands: [],
   brandMenuOpen: false,
   brand: null,
   insights: null,
+  radarRuns: [],
+  webAnalytics: null,
+  analyticsFilter: "all",
+  webConfigOpen: false,
   weekStart: "",
   posts: [],
   selectedId: null,
@@ -92,6 +109,17 @@ const selected = (): Post | null => state.posts.find((p) => p.id === state.selec
 
 function tz(): string {
   return state.brand?.timezone ?? "Asia/Hong_Kong";
+}
+
+function setTab(nextTab: AppTab): void {
+  if (state.tab !== "queue" || nextTab === "queue" || confirmDiscard()) {
+    state.tab = nextTab;
+    const u = new URL(location.href);
+    if (nextTab === "queue") u.searchParams.delete("tab");
+    else u.searchParams.set("tab", nextTab);
+    history.replaceState(null, "", u.toString());
+    render();
+  }
 }
 
 function rememberBrandUrl(brandId: string): void {
@@ -279,6 +307,94 @@ async function refreshInsightsSummary(): Promise<void> {
   }
 }
 
+async function refreshRadar(): Promise<void> {
+  if (!state.brand) return;
+  try {
+    state.radarRuns = await state.api.radarRuns(state.brand.id, 15);
+  } catch {
+    state.radarRuns = [];
+  }
+}
+
+async function refreshWebSnapshot(): Promise<void> {
+  if (!state.brand) return;
+  try {
+    state.webAnalytics = await state.api.webAnalytics(state.brand.id, 30);
+  } catch {
+    state.webAnalytics = null;
+  }
+}
+
+async function triggerWebPull(): Promise<void> {
+  if (!state.brand) return;
+  const brandId = state.brand.id;
+  await run("Sync website analytics", async () => {
+    const view = await state.api.refreshWebAnalytics(brandId, 30);
+    state.webAnalytics = view;
+    if (view.error) {
+      toast(`Web pull error: ${view.error}`, "err");
+    } else {
+      toast(`Synced website funnel · ${view.data?.totals.visits ?? 0} visits · ${view.data?.totals.payment_clicks ?? 0} payment clicks`);
+    }
+  });
+}
+
+async function saveWebConnector(url: string, token: string): Promise<void> {
+  if (!state.brand) return;
+  const brandId = state.brand.id;
+  await run("Save site connector", async () => {
+    const cfg = await state.api.configureWebAnalytics(brandId, {
+      web_analytics_url: url.trim(),
+      ...(token.trim() ? { bearer_token: token.trim() } : {}),
+    });
+    state.webConfigOpen = false;
+    state.brand = await state.api.brand(brandId);
+    if (cfg.configured_url) {
+      state.webAnalytics = await state.api.refreshWebAnalytics(brandId, 30);
+      toast(state.webAnalytics.error ? `Saved URL, pull note: ${state.webAnalytics.error}` : "Site connector saved and synced", state.webAnalytics.error ? "err" : "ok");
+    } else {
+      await refreshWebSnapshot();
+      toast("Site pull connector cleared");
+    }
+  });
+}
+
+async function jumpToManagedPost(postId: string | null, candidateGroup: string | null): Promise<void> {
+  if (!state.brand) return;
+  await run("Open post", async () => {
+    state.tab = "queue";
+    const u = new URL(location.href);
+    u.searchParams.delete("tab");
+    history.replaceState(null, "", u.toString());
+
+    const matchInCurrent =
+      (postId && state.posts.find((p) => p.id === postId)) ||
+      (candidateGroup && state.posts.find((p) => p.candidate_group === candidateGroup));
+    if (matchInCurrent) {
+      await selectPost(matchInCurrent.id);
+      return;
+    }
+
+    // Check recent/upcoming weeks around today if the post is not in the currently loaded week
+    const base = defaultWeekStart(tz());
+    for (const offset of [0, 7, -7, 14, -14, -21, -28]) {
+      const candidate = addDays(base, offset);
+      const { from, to } = weekRange(candidate, tz());
+      const probe = await state.api.posts(state.brand!.id, from, to);
+      const hit =
+        (postId && probe.find((p) => p.id === postId)) ||
+        (candidateGroup && probe.find((p) => p.candidate_group === candidateGroup));
+      if (hit) {
+        state.weekStart = candidate;
+        state.posts = probe;
+        await selectPost(hit.id);
+        return;
+      }
+    }
+    toast("Draft is outside the current window — use week arrows to locate it");
+  });
+}
+
 async function refreshPostMetrics(postId: string): Promise<void> {
   await run("Refresh insights", async () => {
     const updated = await state.api.refreshPostInsights(postId);
@@ -302,10 +418,11 @@ async function refreshBrandMetrics(): Promise<void> {
     const res = await state.api.refreshBrandInsights(brandId, 30);
     state.insights = res.summary;
     await loadWeek();
+    const nativeNote = res.native_synced ? ` (${res.native_synced} native/phone)` : "";
     toast(
       res.failed > 0
-        ? `Synced ${res.synced} post(s), ${res.failed} failed — check post card for details`
-        : `Synced ${res.synced} published post(s) from Threads`,
+        ? `Synced ${res.synced} post(s)${nativeNote}, ${res.failed} failed`
+        : `Synced ${res.synced} post(s)${nativeNote} from Threads`,
       res.failed > 0 ? "err" : "ok",
     );
   });
@@ -353,8 +470,11 @@ async function switchBrand(brandId: string, initialWeek?: string | null): Promis
   state.brandMenuOpen = false;
   state.lightbox = null;
   state.insights = null;
+  state.radarRuns = [];
+  state.webAnalytics = null;
+  state.webConfigOpen = false;
   state.brand = await state.api.brand(brandId);
-  await Promise.all([refreshBrands(), refreshInsightsSummary()]);
+  await Promise.all([refreshBrands(), refreshInsightsSummary(), refreshRadar(), refreshWebSnapshot()]);
   rememberBrandUrl(state.brand.id);
   state.selectedId = null;
   state.weekStart = initialWeek ?? defaultWeekStart(state.brand.timezone);
@@ -673,32 +793,63 @@ function renderHeader(): HTMLElement {
     state.weekStart = addDays(state.weekStart, n * 7);
     void run("Load week", loadWeek);
   };
+  const activeDrafts = state.brands.find((b) => b.id === state.brand?.id)?.draft_count ?? state.posts.filter((p) => p.status === "DRAFT").length;
+  const radarTopicCount = state.radarRuns[0]?.topics.length ?? 0;
+  const views30d = state.insights?.totals.views ?? 0;
+  const modeTabs = h(
+    "nav",
+    { class: "modetabs", role: "tablist", "aria-label": "Control tower views" },
+    ...(
+      [
+        ["queue", "Queue", activeDrafts > 0 ? String(activeDrafts) : null],
+        ["radar", "Radar", radarTopicCount > 0 ? String(radarTopicCount) : null],
+        ["analytics", "Analytics", views30d > 0 ? fmtMetric(views30d) : null],
+      ] as [AppTab, string, string | null][]
+    ).map(([tabId, label, badge]) =>
+      h(
+        "button",
+        {
+          type: "button",
+          role: "tab",
+          id: `tab-${tabId}`,
+          "aria-selected": state.tab === tabId ? "true" : "false",
+          class: `modetab ${state.tab === tabId ? "active" : ""}`,
+          onclick: () => setTab(tabId),
+        },
+        h("span", null, label),
+        badge && h("span", { class: "modetab-badge" }, badge),
+      ),
+    ),
+  );
   return h(
     "header",
     { class: "topbar" },
     renderBrandSwitcher(),
-    h(
-      "div",
-      { class: "weeknav" },
-      h("button", { class: "ghost navbtn", onclick: move(-1), "aria-label": "Previous week" }, "‹"),
-      h("span", null, `${fmt(state.weekStart)} – ${fmt(weekEnd)}`),
-      h("button", { class: "ghost navbtn", onclick: move(1), "aria-label": "Next week" }, "›"),
-    ),
+    modeTabs,
+    state.tab === "queue" &&
+      h(
+        "div",
+        { class: "weeknav" },
+        h("button", { class: "ghost navbtn", onclick: move(-1), "aria-label": "Previous week" }, "‹"),
+        h("span", null, `${fmt(state.weekStart)} – ${fmt(weekEnd)}`),
+        h("button", { class: "ghost navbtn", onclick: move(1), "aria-label": "Next week" }, "›"),
+      ),
     h(
       "div",
       { class: "who" },
-      h(
-        "button",
-        {
-          class: "ghost",
-          onclick: () => {
-            state.dark = !state.dark;
-            render();
+      state.tab === "queue" &&
+        h(
+          "button",
+          {
+            class: "ghost",
+            onclick: () => {
+              state.dark = !state.dark;
+              render();
+            },
+            title: "Toggle preview theme",
           },
-          title: "Toggle preview theme",
-        },
-        state.dark ? "☀︎ Light preview" : "☾ Dark preview",
-      ),
+          state.dark ? "☀︎ Light preview" : "☾ Dark preview",
+        ),
       h("span", { class: "muted" }, state.me),
     ),
   );
@@ -840,14 +991,19 @@ function renderInsightsDrawer(): HTMLElement | null {
                   class: "instop-item",
                   onclick: () => {
                     if (!confirmDiscard()) return;
+                    if (!item.post_id) {
+                      setTab("analytics");
+                      return;
+                    }
+                    const targetId = item.post_id;
                     const targetWeek = mondayOf(localParts(item.scheduled_at).date);
                     void run("Open top hook", async () => {
                       if (targetWeek !== state.weekStart) {
                         state.weekStart = targetWeek;
-                        state.selectedId = item.post_id;
+                        state.selectedId = targetId;
                         await loadWeek();
                       } else {
-                        await selectPost(item.post_id);
+                        await selectPost(targetId);
                       }
                     });
                   },
@@ -859,6 +1015,7 @@ function renderInsightsDrawer(): HTMLElement | null {
                   h("span", null, `${fmtMetric(item.metrics.views)} views`),
                   h("span", null, `· ${fmtMetric(item.metrics.likes)} likes`),
                   h("span", null, `· ${fmtMetric(item.metrics.replies)} replies`),
+                  item.source === "native" && h("span", null, "· native"),
                   item.topic_tag && h("span", null, `· #${item.topic_tag}`),
                 ),
               ),
@@ -1708,12 +1865,40 @@ function renderLive(): void {
 function render(): void {
   clear(root);
   root.className = state.busy ? "busy" : "";
-  append(root, [
-    renderHeader(),
-    renderPolicyBanner(),
-    h("main", { class: "layout" }, renderQueue(), renderPreview(), renderEditor()),
-    renderLightbox(),
-  ]);
+  const body =
+    state.tab === "radar"
+      ? renderRadarView({
+          brand: state.brand,
+          runs: state.radarRuns,
+          busy: state.busy,
+          onOpenDraft: (postId, candidateGroup) => void jumpToManagedPost(postId, candidateGroup),
+          onRefresh: () => void run("Reload Radar", refreshRadar),
+        })
+      : state.tab === "analytics"
+        ? renderAnalyticsView({
+            brand: state.brand,
+            insights: state.insights,
+            web: state.webAnalytics,
+            originFilter: state.analyticsFilter,
+            configOpen: state.webConfigOpen,
+            busy: state.busy,
+            isDemo,
+            onOriginFilter: (f) => {
+              state.analyticsFilter = f;
+              render();
+            },
+            onSyncThreads: () => void refreshBrandMetrics(),
+            onRefreshWeb: () => void triggerWebPull(),
+            onToggleConfig: () => {
+              state.webConfigOpen = !state.webConfigOpen;
+              render();
+            },
+            onSaveWebConfig: (url, token) => void saveWebConnector(url, token),
+            onInspectManagedPost: (postId) => void jumpToManagedPost(postId, null),
+          })
+        : h("main", { class: "layout" }, renderQueue(), renderPreview(), renderEditor());
+
+  append(root, [renderHeader(), renderPolicyBanner(), body, state.tab === "queue" ? renderLightbox() : null]);
 }
 
 // ---------------------------------------------------------------- boot & global listeners

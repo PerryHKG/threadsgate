@@ -1,5 +1,17 @@
 /** In-memory Store with the same conditional-update semantics as D1Store. */
-import type { AuditEntry, BrandRow, BrandSummary, ContentUpdate, PostRow, PostStatus, Store } from "../src/store";
+import type {
+  AccountPostRow,
+  AccountProfileRow,
+  AuditEntry,
+  BrandRow,
+  BrandSummary,
+  ContentUpdate,
+  PostRow,
+  PostStatus,
+  RadarRunRow,
+  Store,
+  WebAnalyticsSnapshotRow,
+} from "../src/store";
 
 export class MemoryStore implements Store {
   brands = new Map<string, BrandRow>();
@@ -229,5 +241,74 @@ export class MemoryStore implements Store {
   }
   async listAudit(postId: string) {
     return this.auditLog.filter((e) => e.post_id === postId);
+  }
+
+  accountPosts = new Map<string, AccountPostRow>();
+  accountProfiles = new Map<string, AccountProfileRow>();
+  radarRuns: RadarRunRow[] = [];
+  webSnapshots = new Map<string, WebAnalyticsSnapshotRow>();
+
+  async listConnectedBrands() {
+    return [...this.brands.values()]
+      .filter((b) => Boolean(b.token_ciphertext) || Boolean(b.web_analytics_url))
+      .map((b) => ({ ...b }));
+  }
+
+  async setBrandWebAnalytics(
+    id: string,
+    cfg: { web_analytics_url: string | null; web_analytics_token_ciphertext: string | null; web_analytics_token_iv: string | null },
+    now: string,
+  ) {
+    const b = this.brands.get(id);
+    if (!b) return;
+    Object.assign(b, cfg, { updated_at: now });
+  }
+
+  async upsertAccountPost(row: AccountPostRow) {
+    this.accountPosts.set(`${row.brand_id}:${row.media_id}`, { ...row });
+  }
+
+  async listAccountPosts(brandId: string, sinceIso: string, limit: number) {
+    return [...this.accountPosts.values()]
+      .filter((r) => r.brand_id === brandId && r.published_at >= sinceIso)
+      .sort((a, b) => b.published_at.localeCompare(a.published_at) || b.media_id.localeCompare(a.media_id))
+      .slice(0, limit)
+      .map((r) => ({ ...r }));
+  }
+
+  async upsertAccountProfile(row: AccountProfileRow) {
+    this.accountProfiles.set(row.brand_id, { ...row });
+  }
+
+  async getAccountProfile(brandId: string) {
+    const r = this.accountProfiles.get(brandId);
+    return r ? { ...r } : null;
+  }
+
+  async insertRadarRun(row: RadarRunRow) {
+    const idx = this.radarRuns.findIndex((r) => r.id === row.id);
+    if (idx >= 0) this.radarRuns[idx] = { ...row };
+    else this.radarRuns.push({ ...row });
+  }
+
+  async listRadarRuns(brandId: string, limit: number) {
+    return this.radarRuns
+      .filter((r) => r.brand_id === brandId)
+      .sort((a, b) => b.run_at.localeCompare(a.run_at) || b.created_at.localeCompare(a.created_at))
+      .slice(0, limit)
+      .map((r) => ({ ...r }));
+  }
+
+  async upsertWebAnalyticsSnapshot(row: WebAnalyticsSnapshotRow) {
+    this.webSnapshots.set(`${row.brand_id}:${row.window_days}`, { ...row });
+  }
+
+  async getWebAnalyticsSnapshot(brandId: string, windowDays: number) {
+    const exact = this.webSnapshots.get(`${brandId}:${windowDays}`);
+    if (exact) return { ...exact };
+    const fallback = [...this.webSnapshots.values()]
+      .filter((r) => r.brand_id === brandId)
+      .sort((a, b) => b.fetched_at.localeCompare(a.fetched_at))[0];
+    return fallback ? { ...fallback } : null;
   }
 }
